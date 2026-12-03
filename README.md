@@ -1,8 +1,5 @@
 # asl-rl
 
-> [!WARNING]
-> Work in progress!
-
 A minimal, performant implementation of PPO in JAX
 
 *(you've heard of rsl-rl, now get ready for asl-rl)*
@@ -70,7 +67,7 @@ python examples/cartpole/play.py
 
 A reasonable question is, if both `asl-rl` and `mjlab` have a MuJoCo Warp interface, why would I ever use `asl-rl`?
 
-Setting aside any opinions on JAX vs Torch, and manager-based APIs, here's a comparison of steps/second on the same humanoid whole-body control example, with the same versions of MuJoCo Warp, and the same xml. Roughly, `asl-rl` is 2x faster:
+Setting aside any opinions on JAX vs Torch, and manager-based APIs, here's a comparison of steps/second on the same humanoid whole-body tracking example, with the same versions of MuJoCo Warp, and the same xml. Roughly, `asl-rl` is 2x faster:
 
 1 GPU (L40S)
 
@@ -94,3 +91,17 @@ Setting aside any opinions on JAX vs Torch, and manager-based APIs, here's a com
 - [brax](https://github.com/google/brax)
 - [gymnax](https://github.com/RobertTLange/gymnax)
 - [purejaxrl](https://github.com/luchris429/purejaxrl)
+
+
+## Citation
+
+I haven't yet put out a paper about `asl-rl` and I'm not sure if I will. But, if it is relevant to your work, consider citing *Safety-Conditioned Motion Tracking for Humanoid Robots*, which was the first paper to use `asl-rl` for training humanoid tracking policies with collision avoidance:
+
+```
+@article{morton2026safetracking,
+  author={Morton, Daniel and Pavone, Marco and Sferrazza, Carlo and Sreenath, Koushil},
+  title={Safety-Conditioned Motion Tracking for Humanoid Robots},
+  journal={arXiv preprint arXiv:2612.03087},
+  year={2026},
+}
+```
