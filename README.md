@@ -32,7 +32,12 @@ The `[all]` flag on installation, by default, installs all backends, cuda13-comp
 
 ## Examples
 
-`asl-rl` comes bundled with a (continuous) cartpole example, based on the [cartpole example from `mjlab`](https://github.com/mujocolab/mjlab/tree/8bb2bc9e187797689ec82c78c35019afd2fd0376/src/mjlab/tasks/cartpole). 
+`asl-rl` comes bundled with two examples:
+
+- (Continuous) cartpole, based on the [cartpole example from `mjlab`](https://github.com/mujocolab/mjlab/tree/8bb2bc9e187797689ec82c78c35019afd2fd0376/src/mjlab/tasks/cartpole). 
+- Humanoid whole-body tracking (BeyondMimic), also based on the [tracking example from `mjlab`](https://github.com/mujocolab/mjlab/tree/a982b2105607524dd5f3567e12ae6cbc325113de/src/mjlab/tasks/tracking)
+
+### Cartpole
 
 Although cartpole is quite simple, this example is great for getting a sense of how to work with `asl-rl`, and how to design envs for different JAX-compatible physics backends.
 
@@ -61,6 +66,19 @@ To play the trained policy in an interactive MuJoCo viewer:
 python examples/cartpole/play.py
 ```
 (Or, add the backend flag, e.g. `python examples/cartpole/play.py --backend mjx`. You'll need to have already trained a policy with that backend.)
+
+### Humanoid Whole-Body Tracking
+
+This example steps things up a notch in terms of sim complexity, and acts as a guide for how to use `asl-rl` and `mjx-warp` together for high-performance PPO on nontrivial examples. 
+
+To train,
+```
+python examples/tracking/train.py
+```
+
+
+**More information coming soon!**
+
 
 
 ## Speed
