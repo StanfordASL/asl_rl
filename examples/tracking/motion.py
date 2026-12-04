@@ -1,10 +1,16 @@
-"""Reference motions in the mjlab / BeyondMimic ``.npz`` format
+"""Reference motions in the mjlab / BeyondMimic .npz format
 
-A motion holds, per frame at 50 Hz: ``joint_pos``, ``joint_vel`` (T, 29) and the
-world-frame ``body_pos_w``, ``body_quat_w``, ``body_lin_vel_w``,
-``body_ang_vel_w`` (T, num_bodies, ...) of every G1 body except the world.
+At 50 Hz, this contains:
+- joint_pos
+- joint_vel
+and for each tracked G1 body,
+- body_pos_w
+- body_quat_w
+- body_lin_vel_w
+- body_ang_vel_w
 
-See ``convert_frax_motion.py`` to produce one from a ``frax`` retargeted motion.
+See `convert_frax_motion.py` to convert a motion retargeted from frax.ik
+to this format
 """
 
 from collections.abc import Sequence
@@ -17,8 +23,6 @@ FPS = 50.0
 
 
 class MotionLoader:
-    """A reference motion sliced to the given bodies, as JAX arrays."""
-
     def __init__(self, motion_file: str | Path, body_indexes: Sequence[int]) -> None:
         with np.load(motion_file) as data:
             fps = float(np.asarray(data["fps"]).reshape(-1)[0])

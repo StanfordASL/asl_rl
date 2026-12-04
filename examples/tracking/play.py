@@ -38,7 +38,6 @@ def main():
     parser.add_argument("--sim-dt", type=float, default=0.001)
     args = parser.parse_args()
 
-    # Same defaults as train.py
     repo_dir = Path(__file__).parent.parent.parent
     log_dir = (
         args.log_dir or repo_dir / "logs" / f"{Path(args.motion_file).stem}-tracking"
@@ -62,8 +61,6 @@ def main():
     body_ids = np.array([m.body(n).id for n in g1.TRACKED_BODY_NAMES])
     motion = MotionLoader(args.motion_file, body_ids - 1)
 
-    # The deployed controller: the same actor observation the env builds,
-    # minus the training noise
     @jax.jit
     def act(frame, anchor_quat, gyro, joint_pos, joint_vel, last_action):
         anchor_ori = anchor_orientation_6d(motion, frame, anchor_quat)
@@ -75,14 +72,14 @@ def main():
         return policy(obs.astype(jnp.float32))
 
     # Start exactly on the reference (RSI noise off)
-    no_rsi = dataclasses.replace(
+    no_rsi_cfg = dataclasses.replace(
         cfg, rsi_pose=(0.0,) * 6, rsi_vel=(0.0,) * 6, rsi_joint_pos=0.0
     )
     lowers, uppers = m.jnt_range[1:].T
 
     def reset():
         qpos, qvel = reference_state(
-            motion, 0, jax.random.key(0), no_rsi, lowers, uppers
+            motion, 0, jax.random.key(0), no_rsi_cfg, lowers, uppers
         )
         mujoco.mj_resetData(m, d)
         d.qpos[:], d.qvel[:] = qpos, qvel

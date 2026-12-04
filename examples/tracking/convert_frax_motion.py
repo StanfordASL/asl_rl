@@ -1,10 +1,8 @@
-"""Convert a retargeted motion from ``frax.ik`` to the training format in ``motion.py``
+"""Convert a retargeted motion from frax.ik to the MJLab BeyondMimic format
 
-The input is an ``.npz`` with ``q = [root position, root wxyz quaternion, joints]``,
-``fps`` and ``joint_names``. It is resampled to 50 Hz, and body poses and velocities
-are computed with MuJoCo forward kinematics::
+(this resamples the file to 50 Hz and adds terms from MuJoCo FK)
 
-    python examples/tracking/convert_frax_motion.py in.npz motions/out.npz
+Example: `python examples/tracking/convert_frax_motion.py in.npz motions/out.npz`
 """
 
 import argparse
@@ -30,7 +28,6 @@ def _slerp(q0: np.ndarray, q1: np.ndarray, t: np.ndarray) -> np.ndarray:
 
 
 def _resample(q: np.ndarray, fps: float) -> np.ndarray:
-    """Resample (T, nq) configurations to 50 Hz (lerp, slerp for the root)."""
     times = np.arange(0.0, (len(q) - 1) / fps + 1e-9, 1.0 / FPS)
     src = times * fps
     i0 = np.minimum(np.floor(src).astype(int), len(q) - 2)
@@ -61,7 +58,6 @@ def _rotate_inverse(quat: np.ndarray, vec: np.ndarray) -> np.ndarray:
 
 
 def _angular_velocity_w(quat: np.ndarray, dt: float) -> np.ndarray:
-    """World-frame angular velocity of a (T, 4) trajectory (mjlab so3 derivative)."""
     rel = _quat_mul(quat[2:], quat[:-2] * np.array([1.0, -1.0, -1.0, -1.0]))
     rel *= np.where(rel[:, :1] < 0.0, -1.0, 1.0)
     sin_half = np.linalg.norm(rel[:, 1:], axis=-1, keepdims=True)
@@ -71,7 +67,6 @@ def _angular_velocity_w(quat: np.ndarray, dt: float) -> np.ndarray:
 
 
 def convert_frax_motion(path: str | Path) -> dict[str, np.ndarray]:
-    """frax.ik motion -> training motion arrays (50 Hz, MuJoCo forward kinematics)."""
     model = mujoco.MjModel.from_xml_path(str(g1.SCENE_XML))
     data = mujoco.MjData(model)
     with np.load(path) as motion:
@@ -84,7 +79,6 @@ def convert_frax_motion(path: str | Path) -> dict[str, np.ndarray]:
 
 
 def motion_from_qpos(model, data, q: np.ndarray) -> dict[str, np.ndarray]:
-    """Training motion arrays from (T, nq) 50 Hz configurations."""
     dt = 1.0 / FPS
     ang_vel_w = _angular_velocity_w(q[:, 3:7], dt)
     qvel = np.concatenate(

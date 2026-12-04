@@ -1,4 +1,4 @@
-"""Quaternion (w, x, y, z) and frame-transform utilities, ported from mjlab."""
+"""Quaternion (w, x, y, z) and frame-transform utilities"""
 
 import jax
 import jax.numpy as jnp
