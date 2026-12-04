@@ -69,16 +69,12 @@ python examples/cartpole/play.py
 
 ### Humanoid Whole-Body Tracking
 
+> [!NOTE]
+> Work in progress! Still needs a bit of cleanup
+
 This example steps things up a notch in terms of sim complexity, and acts as a guide for how to use `asl-rl` and `mjx-warp` together for high-performance PPO on nontrivial examples. 
 
-To train,
-```
-python examples/tracking/train.py
-```
-
-
-**More information coming soon!**
-
+Check out [examples/tracking/README.md](examples/tracking/README.md) for more info.
 
 
 ## Speed
