@@ -11,19 +11,19 @@ import jax.numpy as jnp
 
 @dataclass(frozen=True)
 class AdaptiveSampler:
-    num_frames: int 
+    num_frames: int
     """Number of frames in the reference motion"""
     num_bins: int
     """Number of bins to divide the motion into"""
-    kernel_size: int = 3 
+    kernel_size: int = 3
     """Non-causal kernel window, in bins"""
-    kernel_decay: float = 0.8  
+    kernel_decay: float = 0.8
     """Non-causal kernel exponential decay"""
     uniform_ratio: float = 0.1
     """Share of uniform sampling. 1.0 = fully uniform, 0.0 = fully failure-driven"""
-    ema_alpha: float = 0.001 
+    ema_alpha: float = 0.001
     """EMA smoothing factor for failure rate updates over time"""
-    pool_axis: str | None = None 
+    pool_axis: str | None = None
     """vmap axis to pool failure counts, typically asl_rl.ENV_AXIS. None: keep per-env stats"""
 
     def init(self) -> jax.Array:
@@ -46,6 +46,13 @@ class AdaptiveSampler:
         uniform = jnp.full(self.num_bins, 1.0 / self.num_bins)
         adaptive = jnp.where(total > 0.0, smoothed / jnp.maximum(total, 1e-12), uniform)
         return (1.0 - self.uniform_ratio) * adaptive + self.uniform_ratio * uniform
+
+    def metrics(self, failure_ema: jax.Array) -> dict[str, jax.Array]:
+        """Diagnostics for logging"""
+        probs = self.probabilities(failure_ema)
+        return {
+            "max_prob_ratio": probs.max() * self.num_bins,
+        }
 
     def sample(self, failure_ema: jax.Array, key: jax.Array) -> jax.Array:
         """Sample an episode start frame index"""

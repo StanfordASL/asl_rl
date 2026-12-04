@@ -4,7 +4,6 @@ Based on the BeyondMimic implementation in MJLab
 """
 
 from dataclasses import dataclass
-from typing import Any
 
 import g1_constants as g1
 import jax
@@ -162,52 +161,6 @@ def anchor_orientation_6d(
     return mu.matrix_from_quat(relative)[..., :2].reshape(-1)
 
 
-def tracking_failures(
-    cfg: TrackingConfig,
-    motion: MotionLoader,
-    frame: jax.Array,
-    body_pos: jax.Array,
-    body_quat: jax.Array,
-) -> dict[str, jax.Array]:
-    """mjlab tracking terminations, given the robot's tracked-body poses."""
-    anchor = g1.TRACKED_BODY_NAMES.index(g1.ANCHOR_BODY)
-    ee = np.array([g1.TRACKED_BODY_NAMES.index(n) for n in g1.EE_BODY_NAMES])
-    ref_anchor_pos = motion.body_pos_w[frame, anchor]
-    ref_anchor_quat = motion.body_quat_w[frame, anchor]
-    target_pos, _ = anchored_body_poses(
-        motion, frame, body_pos[anchor], body_quat[anchor]
-    )
-    gravity = jnp.array([0.0, 0.0, -1.0])
-    ori_error = (
-        mu.quat_apply_inverse(ref_anchor_quat, gravity)[2]
-        - mu.quat_apply_inverse(body_quat[anchor], gravity)[2]
-    )
-    return {
-        "bad_anchor_pos": jnp.abs(ref_anchor_pos[2] - body_pos[anchor, 2])
-        > cfg.anchor_pos_threshold,
-        "bad_anchor_ori": jnp.abs(ori_error) > cfg.anchor_ori_threshold,
-        "bad_ee_pos": jnp.any(
-            jnp.abs(target_pos[ee, 2] - body_pos[ee, 2]) > cfg.ee_body_pos_threshold
-        ),
-    }
-
-
-def tracking_errors(
-    motion: MotionLoader, frame: jax.Array, body_pos: jax.Array, body_quat: jax.Array
-) -> dict[str, jax.Array]:
-    anchor = g1.TRACKED_BODY_NAMES.index(g1.ANCHOR_BODY)
-    target_pos, target_quat = anchored_body_poses(
-        motion, frame, body_pos[anchor], body_quat[anchor]
-    )
-    return {
-        "error_body_pos": jnp.mean(jnp.linalg.norm(target_pos - body_pos, axis=-1)),
-        "error_body_ori": jnp.mean(mu.quat_error_magnitude(target_quat, body_quat)),
-        "error_anchor_pos": jnp.linalg.norm(
-            motion.body_pos_w[frame, anchor] - body_pos[anchor]
-        ),
-    }
-
-
 def reference_state(
     motion: MotionLoader,
     frame: jax.Array,
@@ -306,6 +259,9 @@ class TrackingEnv(Environment):
         self._body_ids = np.array([m.body(n).id for n in g1.TRACKED_BODY_NAMES])
         self._anchor_idx = g1.TRACKED_BODY_NAMES.index(g1.ANCHOR_BODY)
         self._anchor_id = m.body(g1.ANCHOR_BODY).id
+        self._ee_idx = np.array(
+            [g1.TRACKED_BODY_NAMES.index(n) for n in g1.EE_BODY_NAMES]
+        )
         self._body_rootid = jnp.array(m.body_rootid)
         self._linvel_adr = int(m.sensor(g1.LOCAL_LINVEL_SENSOR).adr[0])
         self._gyro_adr = int(m.sensor(g1.GYRO_SENSOR).adr[0])
@@ -414,7 +370,13 @@ class TrackingEnv(Environment):
 
         info = {f"reward/{k}": v for k, v in terms.items()}
         info |= {f"termination/{k}": v.astype(jnp.float32) for k, v in reasons.items()}
-        info |= self._metrics(next_state, frame)
+        info |= {
+            f"tracking/{k}": v for k, v in self._metrics(next_state, frame).items()
+        }
+        info |= {
+            f"sampler/{k}": v
+            for k, v in self._sampler.metrics(next_state.sampler_failure_ema).items()
+        }
         obs = self._get_obs(next_state, frame, obs_key)
         return obs, next_state, reward, terminated, truncated, info
 
@@ -563,25 +525,42 @@ class TrackingEnv(Environment):
         }
 
     def _failures(self, state: TrackingState, frame) -> dict[str, jax.Array]:
-        """Termination reasons."""
-        data = state.data
-        reasons = tracking_failures(
-            self.cfg,
-            self._motion,
-            frame,
-            data.xpos[self._body_ids],
-            data.xquat[self._body_ids],
+        """Termination reasons (mjlab tracking terminations, plus NaN guard)."""
+        cfg, data, motion = self.cfg, state.data, self._motion
+        anchor, ee = self._anchor_idx, self._ee_idx
+        body_pos, body_quat = data.xpos[self._body_ids], data.xquat[self._body_ids]
+        ref_anchor_pos = motion.body_pos_w[frame, anchor]
+        ref_anchor_quat = motion.body_quat_w[frame, anchor]
+        target_pos, _ = anchored_body_poses(
+            motion, frame, body_pos[anchor], body_quat[anchor]
         )
-        reasons["nan"] = jnp.isnan(data.qpos).any() | jnp.isnan(data.qvel).any()
-        return reasons
+        gravity = jnp.array([0.0, 0.0, -1.0])
+        ori_error = (
+            mu.quat_apply_inverse(ref_anchor_quat, gravity)[2]
+            - mu.quat_apply_inverse(body_quat[anchor], gravity)[2]
+        )
+        return {
+            "bad_anchor_pos": jnp.abs(ref_anchor_pos[2] - body_pos[anchor, 2])
+            > cfg.anchor_pos_threshold,
+            "bad_anchor_ori": jnp.abs(ori_error) > cfg.anchor_ori_threshold,
+            "bad_ee_pos": jnp.any(
+                jnp.abs(target_pos[ee, 2] - body_pos[ee, 2]) > cfg.ee_body_pos_threshold
+            ),
+            "nan": jnp.isnan(data.qpos).any() | jnp.isnan(data.qvel).any(),
+        }
 
-    def _metrics(self, state: TrackingState, frame) -> dict[str, Any]:
-        data = state.data
-        errors = tracking_errors(
-            self._motion, frame, data.xpos[self._body_ids], data.xquat[self._body_ids]
+    def _metrics(self, state: TrackingState, frame) -> dict[str, jax.Array]:
+        """Unweighted tracking errors, for logging."""
+        data, motion = state.data, self._motion
+        anchor = self._anchor_idx
+        body_pos, body_quat = data.xpos[self._body_ids], data.xquat[self._body_ids]
+        target_pos, target_quat = anchored_body_poses(
+            motion, frame, body_pos[anchor], body_quat[anchor]
         )
-        probs = self._sampler.probabilities(state.sampler_failure_ema)
-        return {f"tracking/{k}": v for k, v in errors.items()} | {
-            # Start-frame concentration: max bin probability x num_bins (1 = uniform)
-            "sampler/max_prob_ratio": probs.max() * self._sampler.num_bins,
+        return {
+            "error_body_pos": jnp.mean(jnp.linalg.norm(target_pos - body_pos, axis=-1)),
+            "error_body_ori": jnp.mean(mu.quat_error_magnitude(target_quat, body_quat)),
+            "error_anchor_pos": jnp.linalg.norm(
+                motion.body_pos_w[frame, anchor] - body_pos[anchor]
+            ),
         }
