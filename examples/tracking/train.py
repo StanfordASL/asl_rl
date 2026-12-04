@@ -43,7 +43,7 @@ def main():
     parser.add_argument("--num-envs", type=int, default=4096, help="Total, all GPUs")
     parser.add_argument("--num-gpus", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--log-dir", type=str)
+    parser.add_argument("--log-dir", type=str, help="Default: logs/<motion>-tracking")
     args = parser.parse_args()
 
     env = TrackingEnv(
@@ -65,7 +65,9 @@ def main():
         name=run_name,
         config={"ppo": cfg, "env": env.cfg},
     )
-    runner = OnPolicyRunner(env, cfg, log_dir=args.log_dir, logger=logger)
+    repo_dir = Path(__file__).parent.parent.parent
+    log_dir = args.log_dir or repo_dir / "logs" / run_name
+    runner = OnPolicyRunner(env, cfg, log_dir=log_dir, logger=logger)
     if args.checkpoint:
         runner.load(args.checkpoint)
     runner.learn(args.iterations)

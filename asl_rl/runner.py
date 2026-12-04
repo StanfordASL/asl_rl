@@ -161,13 +161,13 @@ class OnPolicyRunner:
         self,
         env: Any,
         cfg: PPOConfig,
-        log_dir: str | None = None,
+        log_dir: str | os.PathLike,
         logger: Any = None,  # asl_rl.wandb_utils.Logger if wandb installed
         network: Any | None = None,
     ):
         self.env = env
         self.cfg = cfg
-        self.log_dir = None if log_dir is None else str(log_dir)
+        self.log_dir = str(log_dir)
         self.logger = logger
 
         # Wrap environment with LogWrapper and AutoResetWrapper
@@ -454,8 +454,7 @@ class OnPolicyRunner:
             iters_since_log += 1
 
             should_save = (
-                self.log_dir is not None
-                and self.cfg.save_interval > 0
+                self.cfg.save_interval > 0
                 and iteration % self.cfg.save_interval == 0
             )
             if (
@@ -515,7 +514,7 @@ class OnPolicyRunner:
         self.key = training_key
 
         # Final save, unless the last iteration already landed on a save interval
-        if self.log_dir is not None and not should_save:
+        if not should_save:
             self.save(
                 os.path.join(self.log_dir, f"model_{last_iteration}.pkl"),
                 train_state,
