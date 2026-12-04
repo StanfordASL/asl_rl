@@ -13,3 +13,4 @@ I've made my own limited changes as well:
 
 - Changed the actuator ordering to match the joint ordering
 - Set the "home" keyframe to match the KNEES_BENT_KEYFRAME used by BeyondMimic
+- Raised the solver iterations to iterations=20, ls_iterations=35 in `scene_flat.xml` -- otherwise, mjwarp throws a bunch of convergence warnings

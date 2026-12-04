@@ -1,6 +1,8 @@
 <mujoco model="unitree_g1 scene flat">
   <include file="unitree_g1_mjlab.xml" />
 
+  <option iterations="20" ls_iterations="35" />
+
   <visual>
     <map znear="0.01" zfar="200" />
     <quality shadowsize="8192" />

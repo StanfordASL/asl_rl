@@ -49,8 +49,6 @@ def main():
     cfg = TrackingConfig(motion_file=args.motion_file, sim_dt=args.sim_dt)
     m = mujoco.MjModel.from_xml_path(str(g1.SCENE_XML))
     m.opt.timestep = cfg.sim_dt
-    m.opt.iterations = cfg.solver_iterations
-    m.opt.ls_iterations = cfg.solver_ls_iterations
     d = mujoco.MjData(m)
     n_substeps = round(cfg.ctrl_dt / cfg.sim_dt)
 

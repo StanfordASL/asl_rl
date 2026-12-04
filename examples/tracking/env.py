@@ -24,12 +24,10 @@ from asl_rl import ENV_AXIS, Environment, Observation
 class TrackingConfig:
     motion_file: str
 
-    # Timing and solver (mjlab: 200 Hz physics, 50 Hz control, 10 s episodes)
+    # Timing (200 Hz physics, 50 Hz control, 10 s episodes)
     ctrl_dt: float = 0.02
     sim_dt: float = 0.005
     episode_length: int = 500
-    solver_iterations: int = 20
-    solver_ls_iterations: int = 35
 
     # Actor observation noise (uniform half-widths)
     noise_anchor_ori: float = 0.05
@@ -237,8 +235,6 @@ class TrackingEnv(Environment):
         self.cfg = cfg
         m = mujoco.MjModel.from_xml_path(str(g1.SCENE_XML))
         m.opt.timestep = cfg.sim_dt
-        m.opt.iterations = cfg.solver_iterations
-        m.opt.ls_iterations = cfg.solver_ls_iterations
         self._mj_model = m
         self._mjx_model = mjx.put_model(m, impl="warp")
         # Data buffers are allocated once and only their state fields are
