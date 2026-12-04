@@ -83,16 +83,11 @@ class TrackingConfig:
     obs_clip: float = 100.0
     reward_clip: float = 100.0
 
-    # MuJoCo Warp buffers. The contact pool is shared by all worlds on a device,
-    # so it is scaled by num_envs (environments per device)
+    # MuJoCo Warp buffers
     nconmax: int = 64
     njmax: int = 256
+
     num_envs: int = 1
-
-
-# ----------------------------------------------------------------------------
-# Task helpers
-# ----------------------------------------------------------------------------
 
 
 def anchored_body_poses(
@@ -101,12 +96,7 @@ def anchored_body_poses(
     robot_anchor_pos: jax.Array,
     robot_anchor_quat: jax.Array,
 ) -> tuple[jax.Array, jax.Array]:
-    """Reference body poses at ``frame``, re-anchored to the robot.
-
-    The reference's planar (xy, yaw) anchor pose is mapped onto the robot's
-    anchor, and the same rigid transform is applied to every tracked body;
-    heights and tilt come from the reference. This is the tracking target.
-    """
+    """Reference body poses at `frame`, re-anchored to the robot"""
     anchor = g1.ANCHOR_IDX
     ref_pos = motion.body_pos_w[frame]
     ref_quat = motion.body_quat_w[frame]
@@ -130,13 +120,6 @@ def actor_observation(
     joint_vel: jax.Array,
     last_action: jax.Array,
 ) -> jax.Array:
-    """The deployed policy's input. ``joint_pos`` is relative to the home pose
-    and ``anchor_ori_6d`` comes from anchor_orientation_6d().
-
-    No term needs a global state estimate. Layout:
-    [ref joint pos, ref joint vel, anchor ori 6D, base ang vel, joint pos,
-    joint vel, last action].
-    """
     return jnp.concatenate(
         [
             motion.joint_pos[frame],
@@ -153,7 +136,6 @@ def actor_observation(
 def anchor_orientation_6d(
     motion: MotionLoader, frame: jax.Array, robot_anchor_quat: jax.Array
 ) -> jax.Array:
-    """Reference anchor orientation in the robot anchor frame, as 2 matrix columns."""
     ref_quat = motion.body_quat_w[frame, g1.ANCHOR_IDX]
     relative = mu.quat_mul(mu.quat_inv(robot_anchor_quat), ref_quat)
     return mu.matrix_from_quat(relative)[..., :2].reshape(-1)
@@ -167,8 +149,7 @@ def reference_state(
     joint_uppers: jax.Array,
     key: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
-    """(qpos, qvel) at a reference frame. With a ``key``, adds RSI noise from
-    ``cfg.rsi_*``; without one, the state is exactly on the reference."""
+    """(qpos, qvel) at a reference frame. With `key``, adds RSI noise"""
     joint_pos = motion.joint_pos[frame]
     pose_noise = jnp.zeros(6)
     vel_noise = jnp.zeros(6)
@@ -224,11 +205,6 @@ def body_vel_w(data: mjx.Data, body_ids, body_rootid) -> tuple[jax.Array, jax.Ar
     return lin, cvel[:, :3]
 
 
-# ----------------------------------------------------------------------------
-# Environment
-# ----------------------------------------------------------------------------
-
-
 @struct.dataclass
 class TrackingState:
     data: mjx.Data
@@ -238,7 +214,7 @@ class TrackingState:
     action_delay: jax.Array
     push_interval_steps: jax.Array
     dr: DomainRandomization
-    sampler_failure_ema: jax.Array  # start-frame statistics, kept across resets
+    sampler_failure_ema: jax.Array
 
 
 class TrackingEnv(Environment):
@@ -295,10 +271,6 @@ class TrackingEnv(Environment):
 
     def _frame(self, state: TrackingState) -> jax.Array:
         return jnp.minimum(state.start_frame + state.step, self._num_frames - 1)
-
-    # ------------------------------------------------------------------
-    # Reset and step
-    # ------------------------------------------------------------------
 
     def reset(self, key: jax.Array, ctx=None) -> tuple[Observation, TrackingState]:
         return self._reset(key, self._sampler.init())
@@ -359,7 +331,6 @@ class TrackingEnv(Environment):
         reasons = self._failures(next_state, frame)
         terminated = jnp.any(jnp.stack(list(reasons.values())))
         terms = self._reward_terms(next_state, frame, action, state.last_act)
-        # mjlab scales rewards by dt; the clip guards against a diverged sim
         reward = jnp.nan_to_num(sum(terms.values()) * self.cfg.ctrl_dt)
         reward = jnp.clip(reward, -self.cfg.reward_clip, self.cfg.reward_clip)
         truncated = (next_state.step >= self.cfg.episode_length) | (
@@ -396,10 +367,6 @@ class TrackingEnv(Environment):
         data, _ = jax.lax.scan(substep, data, jnp.arange(self._n_substeps))
         return mjx.forward(model, data)  # refresh xpos, sensors, ... for the obs
 
-    # ------------------------------------------------------------------
-    # Observation, reward, termination, metrics
-    # ------------------------------------------------------------------
-
     def _get_obs(self, state: TrackingState, frame, key) -> Observation:
         cfg, data = self.cfg, state.data
         body_pos_w, body_quat_w = data.xpos[self._body_ids], data.xquat[self._body_ids]
@@ -425,8 +392,7 @@ class TrackingEnv(Environment):
             state.last_act,
         )
 
-        # Privileged critic: clean terms, the anchor position error, base linear
-        # velocity, and the tracked-body poses in the anchor frame
+        # Privileged critic
         anchor_pos_b, _ = mu.subtract_frame_transforms(
             anchor_pos,
             anchor_quat,
@@ -463,7 +429,6 @@ class TrackingEnv(Environment):
         return Observation(actor=clean(actor), critic=clean(critic))
 
     def _reward_terms(self, state: TrackingState, frame, action, prev_action) -> dict:
-        """Weighted reward terms (summed, then scaled by ctrl_dt)."""
         cfg, data, motion = self.cfg, state.data, self._motion
         body_pos, body_quat = data.xpos[self._body_ids], data.xquat[self._body_ids]
         anchor_pos, anchor_quat = body_pos[g1.ANCHOR_IDX], body_quat[g1.ANCHOR_IDX]
@@ -522,7 +487,6 @@ class TrackingEnv(Environment):
         }
 
     def _failures(self, state: TrackingState, frame) -> dict[str, jax.Array]:
-        """Termination reasons (mjlab tracking terminations, plus NaN guard)."""
         cfg, data, motion = self.cfg, state.data, self._motion
         anchor = g1.ANCHOR_IDX
         ee = np.array(g1.EE_IDX)
@@ -548,7 +512,6 @@ class TrackingEnv(Environment):
         }
 
     def _metrics(self, state: TrackingState, frame) -> dict[str, jax.Array]:
-        """Unweighted tracking errors, for logging."""
         data, motion = state.data, self._motion
         anchor = g1.ANCHOR_IDX
         body_pos, body_quat = data.xpos[self._body_ids], data.xquat[self._body_ids]
