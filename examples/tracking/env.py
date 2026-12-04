@@ -251,13 +251,12 @@ class TrackingEnv(Environment):
             m, cfg.soft_joint_pos_limit_factor
         )
 
-        # The motion excludes the world body, so motion body j is model body j + 1
         self._body_ids = np.array([m.body(n).id for n in g1.TRACKED_BODY_NAMES])
         self._body_rootid = jnp.array(m.body_rootid)
         self._linvel_adr = int(m.sensor(g1.LOCAL_LINVEL_SENSOR).adr[0])
         self._gyro_adr = int(m.sensor(g1.GYRO_SENSOR).adr[0])
 
-        self._motion = MotionLoader(cfg.motion_file, self._body_ids - 1)
+        self._motion = MotionLoader(cfg.motion_file, self._body_ids)
         self._num_frames = self._motion.time_step_total
         self._sampler = AdaptiveSampler(
             num_frames=self._num_frames,

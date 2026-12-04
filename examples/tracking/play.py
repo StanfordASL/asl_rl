@@ -57,7 +57,7 @@ def main():
     anchor_id = m.body(g1.ANCHOR_BODY).id
     gyro_adr = m.sensor(g1.GYRO_SENSOR).adr[0]
     body_ids = np.array([m.body(n).id for n in g1.TRACKED_BODY_NAMES])
-    motion = MotionLoader(args.motion_file, body_ids - 1)
+    motion = MotionLoader(args.motion_file, body_ids)
 
     @jax.jit
     def act(frame, anchor_quat, gyro, joint_pos, joint_vel, last_action):
