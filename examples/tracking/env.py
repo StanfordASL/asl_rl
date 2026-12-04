@@ -10,7 +10,7 @@ import jax
 import jax.numpy as jnp
 import mujoco
 import numpy as np
-from asl_rl import Environment, Observation
+from asl_rl import ENV_AXIS, Environment, Observation
 from flax import struct
 from mujoco import mjx
 
@@ -71,7 +71,6 @@ class TrackingConfig:
     adaptive_kernel_size: int = 3
     adaptive_kernel_decay: float = 0.8
     adaptive_ema_alpha: float = 0.001
-    adaptive_pool_axis: str | None = None
 
     # Actuation delay: the PD target follows the previous action for this many
     # physics substeps (sampled per episode)
@@ -321,7 +320,7 @@ class TrackingEnv(Environment):
             kernel_decay=cfg.adaptive_kernel_decay,
             uniform_ratio=cfg.adaptive_uniform_ratio,
             ema_alpha=cfg.adaptive_ema_alpha,
-            pool_axis=cfg.adaptive_pool_axis,
+            pool_axis=ENV_AXIS,
         )
         self._randomizer = DomainRandomizer(
             nu=self._nu,

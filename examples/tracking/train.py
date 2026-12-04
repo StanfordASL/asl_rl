@@ -2,7 +2,7 @@ import argparse
 
 from pathlib import Path
 
-from asl_rl import ENV_AXIS, PPOConfig, OnPolicyRunner
+from asl_rl import PPOConfig, OnPolicyRunner
 from asl_rl.wandb_utils import Logger
 
 from env import TrackingConfig, TrackingEnv
@@ -50,7 +50,6 @@ def main():
         TrackingConfig(
             motion_file=args.motion_file,
             num_envs=args.num_envs // args.num_gpus,
-            adaptive_pool_axis=ENV_AXIS,
         )
     )
     motion_name = Path(args.motion_file).stem
