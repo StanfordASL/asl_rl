@@ -13,12 +13,12 @@ import numpy as np
 from asl_rl import Environment, Observation
 from flax import struct
 from mujoco import mjx
- 
+
 # local imports (TODO: rename some of these)
 import g1
 import math_utils as mu
 from adaptive_sampling import AdaptiveSampler
-from domain_rand import DomainRandomization, DomainRandomizer
+from domain_randomization import DomainRandomization, DomainRandomizer
 from motion import MotionLoader
 
 
