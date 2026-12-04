@@ -6,19 +6,19 @@ Based on the BeyondMimic implementation in MJLab
 from dataclasses import dataclass
 from typing import Any
 
+import g1_constants as g1
 import jax
 import jax.numpy as jnp
+import math_utils as mu
 import mujoco
 import numpy as np
-from asl_rl import ENV_AXIS, Environment, Observation
-from flax import struct
-from mujoco import mjx
-
-import g1_constants as g1
-import math_utils as mu
 from adaptive_sampling import AdaptiveSampler
 from domain_randomization import DomainRandomization, DomainRandomizer
+from flax import struct
 from motion import MotionLoader
+from mujoco import mjx
+
+from asl_rl import ENV_AXIS, Environment, Observation
 
 
 @dataclass(frozen=True)

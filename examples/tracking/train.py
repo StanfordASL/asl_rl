@@ -1,11 +1,10 @@
 import argparse
-
 from pathlib import Path
 
-from asl_rl import PPOConfig, OnPolicyRunner
-from asl_rl.wandb_utils import Logger
-
 from env import TrackingConfig, TrackingEnv
+
+from asl_rl import OnPolicyRunner, PPOConfig
+from asl_rl.wandb_utils import Logger
 
 
 def get_config(num_envs: int, num_gpus: int, seed: int) -> PPOConfig:

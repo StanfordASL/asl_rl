@@ -10,10 +10,9 @@ are computed with MuJoCo forward kinematics::
 import argparse
 from pathlib import Path
 
+import g1_constants as g1
 import mujoco
 import numpy as np
-
-import g1_constants as g1
 from motion import FPS
 
 

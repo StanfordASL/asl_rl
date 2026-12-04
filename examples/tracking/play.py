@@ -13,15 +13,12 @@ import dataclasses
 import time
 from pathlib import Path
 
+import g1_constants as g1
 import jax
 import jax.numpy as jnp
 import mujoco
 import mujoco.viewer
 import numpy as np
-
-from asl_rl import latest_checkpoint, load_policy
-
-import g1_constants as g1
 from env import (
     TrackingConfig,
     actor_observation,
@@ -29,6 +26,8 @@ from env import (
     reference_state,
 )
 from motion import MotionLoader
+
+from asl_rl import latest_checkpoint, load_policy
 
 
 def main():
