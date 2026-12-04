@@ -4,7 +4,6 @@ from pathlib import Path
 
 ASSETS_DIR = Path(__file__).resolve().parents[2] / "assets" / "unitree_g1"
 SCENE_XML = ASSETS_DIR / "scene_flat.xml"
-SPHERE_MODEL_FILE = ASSETS_DIR / "g1_spheres.yml"
 
 # Pelvis IMU sensors.
 LOCAL_LINVEL_SENSOR = "imu_lin_vel"
@@ -35,10 +34,6 @@ FOOT_GEOM_NAMES = tuple(
 # Body the reference motion is anchored to, and the body whose COM is randomized.
 ANCHOR_BODY = "torso_link"
 COM_RANDOMIZATION_BODY = "torso_link"
-
-# Floating-base body. Safety observations are expressed in its frame, which is
-# observable on hardware without a global state estimate.
-ROOT_BODY = "pelvis"
 
 # Bodies tracked by the motion command, in mjlab order.
 TRACKED_BODY_NAMES = (

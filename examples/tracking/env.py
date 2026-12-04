@@ -96,30 +96,27 @@ class TrackingConfig:
 
 
 # ----------------------------------------------------------------------------
-# Shared with the safe tracking task, recovery, and CPU evaluation
+# Task helpers
 # ----------------------------------------------------------------------------
 
 
 def anchored_body_poses(
     motion: MotionLoader,
-    anchor_step: jax.Array,
-    target_step: jax.Array,
+    frame: jax.Array,
     robot_anchor_pos: jax.Array,
     robot_anchor_quat: jax.Array,
 ) -> tuple[jax.Array, jax.Array]:
-    """Reference bodies at ``target_step``, re-anchored at ``anchor_step``.
+    """Reference body poses at ``frame``, re-anchored to the robot.
 
-    The reference's planar (xy, yaw) anchor pose at ``anchor_step`` is mapped
-    onto the robot's anchor, and the same rigid transform is applied to the
-    bodies at ``target_step``; heights and tilt come from the reference. With
-    equal steps this is the tracking target; with a future ``target_step`` it is
-    where the bodies would be if the robot tracked the reference from here.
+    The reference's planar (xy, yaw) anchor pose is mapped onto the robot's
+    anchor, and the same rigid transform is applied to every tracked body;
+    heights and tilt come from the reference. This is the tracking target.
     """
     anchor = g1.TRACKED_BODY_NAMES.index(g1.ANCHOR_BODY)
-    ref_pos = motion.body_pos_w[target_step]
-    ref_quat = motion.body_quat_w[target_step]
-    ref_anchor_pos = motion.body_pos_w[anchor_step, anchor]
-    ref_anchor_quat = motion.body_quat_w[anchor_step, anchor]
+    ref_pos = motion.body_pos_w[frame]
+    ref_quat = motion.body_quat_w[frame]
+    ref_anchor_pos = ref_pos[anchor]
+    ref_anchor_quat = ref_quat[anchor]
     delta_pos = robot_anchor_pos.at[2].set(ref_anchor_pos[2])
     delta_ori = mu.yaw_quat(
         mu.quat_mul(robot_anchor_quat, mu.quat_inv(ref_anchor_quat))
@@ -137,14 +134,13 @@ def actor_observation(
     joint_pos: jax.Array,
     joint_vel: jax.Array,
     last_action: jax.Array,
-    safety: jax.Array,
 ) -> jax.Array:
     """The deployed policy's input. ``joint_pos`` is relative to the home pose
     and ``anchor_ori_6d`` comes from anchor_orientation_6d().
 
     No term needs a global state estimate. Layout:
     [ref joint pos, ref joint vel, anchor ori 6D, base ang vel, joint pos,
-    joint vel, last action, safety (empty for the nominal task)].
+    joint vel, last action].
     """
     return jnp.concatenate(
         [
@@ -155,7 +151,6 @@ def actor_observation(
             joint_pos,
             joint_vel,
             last_action,
-            safety,
         ]
     )
 
@@ -182,7 +177,7 @@ def tracking_failures(
     ref_anchor_pos = motion.body_pos_w[frame, anchor]
     ref_anchor_quat = motion.body_quat_w[frame, anchor]
     target_pos, _ = anchored_body_poses(
-        motion, frame, frame, body_pos[anchor], body_quat[anchor]
+        motion, frame, body_pos[anchor], body_quat[anchor]
     )
     gravity = jnp.array([0.0, 0.0, -1.0])
     ori_error = (
@@ -204,7 +199,7 @@ def tracking_errors(
 ) -> dict[str, jax.Array]:
     anchor = g1.TRACKED_BODY_NAMES.index(g1.ANCHOR_BODY)
     target_pos, target_quat = anchored_body_poses(
-        motion, frame, frame, body_pos[anchor], body_quat[anchor]
+        motion, frame, body_pos[anchor], body_quat[anchor]
     )
     return {
         "error_body_pos": jnp.mean(jnp.linalg.norm(target_pos - body_pos, axis=-1)),
@@ -285,9 +280,7 @@ class TrackingState:
 
 
 class TrackingEnv(Environment):
-    """The tracking task. Subclasses add to it through the ``_init_extra``,
-    ``_step_extra``, ``_extra_obs``, ``_reward_terms``, ``_failures``, and
-    ``_metrics`` hooks, which receive spare random keys from reset and step."""
+    """Whole-body motion tracking for the Unitree G1"""
 
     def __init__(self, cfg: TrackingConfig):
         self.cfg = cfg
@@ -315,7 +308,6 @@ class TrackingEnv(Environment):
         self._body_ids = np.array([m.body(n).id for n in g1.TRACKED_BODY_NAMES])
         self._anchor_idx = g1.TRACKED_BODY_NAMES.index(g1.ANCHOR_BODY)
         self._anchor_id = m.body(g1.ANCHOR_BODY).id
-        self._root_id = m.body(g1.ROOT_BODY).id
         self._body_rootid = jnp.array(m.body_rootid)
         self._linvel_adr = int(m.sensor(g1.LOCAL_LINVEL_SENSOR).adr[0])
         self._gyro_adr = int(m.sensor(g1.GYRO_SENSOR).adr[0])
@@ -360,8 +352,9 @@ class TrackingEnv(Environment):
 
     def _reset(self, key: jax.Array, failure_ema: jax.Array):
         cfg = self.cfg
-        keys = jax.random.split(key, 9)
-        frame_key, rsi_key, push_key, dr_key, delay_key = keys[:5]
+        frame_key, rsi_key, push_key, dr_key, delay_key, obs_key = jax.random.split(
+            key, 6
+        )
 
         dr = self._randomizer.sample(dr_key)
         model = self._randomizer.randomize_model(self._mjx_model, dr)
@@ -390,11 +383,10 @@ class TrackingEnv(Environment):
             dr=dr,
             sampler_failure_ema=failure_ema,
         )
-        state = self._init_extra(state, keys[5:8])
-        return self._get_obs(state, frame, keys[8]), state
+        return self._get_obs(state, frame, obs_key), state
 
     def step(self, key: jax.Array, state: TrackingState, action: jax.Array, ctx=None):
-        push_key, obs_key, term_key, *extra_keys = jax.random.split(key, 5)
+        push_key, obs_key = jax.random.split(key)
         model = self._randomizer.randomize_model(self._mjx_model, state.dr)
         data = push(
             state.data,
@@ -405,10 +397,9 @@ class TrackingEnv(Environment):
         )
         data = self._sim_step(model, data, state, action)
         next_state = state.replace(data=data, step=state.step + 1, last_act=action)
-        next_state = self._step_extra(next_state, jnp.stack(extra_keys))
         frame = self._frame(next_state)
 
-        reasons = self._failures(next_state, frame, term_key)
+        reasons = self._failures(next_state, frame)
         terminated = jnp.any(jnp.stack(list(reasons.values())))
         terms = self._reward_terms(next_state, state.last_act, frame)
         # mjlab scales rewards by dt; the clip guards against a diverged sim
@@ -443,22 +434,6 @@ class TrackingEnv(Environment):
         return mjx.forward(model, data)  # refresh xpos, sensors, ... for the obs
 
     # ------------------------------------------------------------------
-    # Extension hooks (no-ops for the nominal task)
-    # ------------------------------------------------------------------
-
-    def _init_extra(self, state: TrackingState, keys: jax.Array) -> TrackingState:
-        """Extend the state at reset (3 keys)."""
-        return state
-
-    def _step_extra(self, state: TrackingState, keys: jax.Array) -> TrackingState:
-        """Update the extension after the physics step (2 keys)."""
-        return state
-
-    def _extra_obs(self, state: TrackingState, frame) -> tuple[jax.Array, jax.Array]:
-        """(actor, critic) blocks appended to the observations."""
-        return jnp.zeros(0), jnp.zeros(0)
-
-    # ------------------------------------------------------------------
     # Observation, reward, termination, metrics
     # ------------------------------------------------------------------
 
@@ -473,7 +448,6 @@ class TrackingEnv(Environment):
         joint_pos = data.qpos[7:] - self._default_pose
         joint_vel = data.qvel[6:]
         anchor_ori = anchor_orientation_6d(self._motion, frame, anchor_quat)
-        actor_extra, critic_extra = self._extra_obs(state, frame)
 
         def noisy(x, scale, k):
             return x + jax.random.uniform(k, x.shape, minval=-scale, maxval=scale)
@@ -488,7 +462,6 @@ class TrackingEnv(Environment):
             noisy(joint_pos + state.dr.encoder_bias, cfg.noise_joint_pos, k[2]),
             noisy(joint_vel, cfg.noise_joint_vel, k[3]),
             state.last_act,
-            actor_extra,
         )
 
         # Privileged critic: clean terms, the anchor position error, base linear
@@ -519,7 +492,6 @@ class TrackingEnv(Environment):
                 joint_pos,
                 joint_vel,
                 state.last_act,
-                critic_extra,
             ]
         )
 
@@ -542,7 +514,7 @@ class TrackingEnv(Environment):
         ref_anchor_quat = motion.body_quat_w[frame, self._anchor_idx]
         body_pos, body_quat = data.xpos[self._body_ids], data.xquat[self._body_ids]
         target_pos, target_quat = anchored_body_poses(
-            motion, frame, frame, anchor_pos, anchor_quat
+            motion, frame, anchor_pos, anchor_quat
         )
         lin_vel, ang_vel = body_vel_w(data, self._body_ids, self._body_rootid)
 
@@ -592,7 +564,7 @@ class TrackingEnv(Environment):
             "joint_limit": cfg.w_joint_limit * joint_limit,
         }
 
-    def _failures(self, state: TrackingState, frame, key) -> dict[str, jax.Array]:
+    def _failures(self, state: TrackingState, frame) -> dict[str, jax.Array]:
         """Termination reasons."""
         data = state.data
         reasons = tracking_failures(
