@@ -67,7 +67,7 @@ class TrackingConfig:
     rsi_joint_pos: float = 0.1
 
     # Start-frame sampling over 1 s bins (see AdaptiveSampler)
-    adaptive_uniform_ratio: float = 1.0
+    adaptive_uniform_ratio: float = 0.1
     adaptive_kernel_size: int = 3
     adaptive_kernel_decay: float = 0.8
     adaptive_ema_alpha: float = 0.001
