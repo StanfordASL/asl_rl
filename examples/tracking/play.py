@@ -9,7 +9,6 @@ os.environ["JAX_ENABLE_X64"] = "True"
 os.environ["JAX_PLATFORMS"] = "cpu"
 
 import argparse
-import dataclasses
 import time
 from pathlib import Path
 
@@ -69,16 +68,10 @@ def main():
         obs = jnp.clip(jnp.nan_to_num(obs), -cfg.obs_clip, cfg.obs_clip)
         return policy(obs.astype(jnp.float32))
 
-    # Start exactly on the reference (RSI noise off)
-    no_rsi_cfg = dataclasses.replace(
-        cfg, rsi_pose=(0.0,) * 6, rsi_vel=(0.0,) * 6, rsi_joint_pos=0.0
-    )
     lowers, uppers = m.jnt_range[1:].T
 
     def reset():
-        qpos, qvel = reference_state(
-            motion, 0, jax.random.key(0), no_rsi_cfg, lowers, uppers
-        )
+        qpos, qvel = reference_state(motion, 0, cfg, lowers, uppers)
         mujoco.mj_resetData(m, d)
         d.qpos[:], d.qvel[:] = qpos, qvel
         mujoco.mj_forward(m, d)

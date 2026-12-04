@@ -162,27 +162,40 @@ def anchor_orientation_6d(
 def reference_state(
     motion: MotionLoader,
     frame: jax.Array,
-    key: jax.Array,
-    cfg,
+    cfg: TrackingConfig,
     joint_lowers: jax.Array,
     joint_uppers: jax.Array,
+    key: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
-    """(qpos, qvel) at a reference frame with RSI noise from ``cfg.rsi_*``."""
-    pose_key, vel_key, joint_key = jax.random.split(key, 3)
-    pose_range, vel_range = jnp.array(cfg.rsi_pose), jnp.array(cfg.rsi_vel)
-    pose = jax.random.uniform(pose_key, (6,), minval=-pose_range, maxval=pose_range)
-    vel = jax.random.uniform(vel_key, (6,), minval=-vel_range, maxval=vel_range)
-    root_pos = motion.body_pos_w[frame, 0] + pose[:3]
-    root_quat = mu.quat_mul(
-        mu.quat_from_euler_xyz(pose[3], pose[4], pose[5]), motion.body_quat_w[frame, 0]
-    )
-    lin_vel = motion.body_lin_vel_w[frame, 0] + vel[:3]
-    ang_vel = motion.body_ang_vel_w[frame, 0] + vel[3:]
+    """(qpos, qvel) at a reference frame. With a ``key``, adds RSI noise from
+    ``cfg.rsi_*``; without one, the state is exactly on the reference."""
     joint_pos = motion.joint_pos[frame]
-    joint_pos += jax.random.uniform(
-        joint_key, joint_pos.shape, minval=-cfg.rsi_joint_pos, maxval=cfg.rsi_joint_pos
+    pose_noise = jnp.zeros(6)
+    vel_noise = jnp.zeros(6)
+    joint_noise = jnp.zeros_like(joint_pos)
+    if key is not None:  # Sample noise to add
+        pose_key, vel_key, joint_key = jax.random.split(key, 3)
+        pose_range, vel_range = jnp.array(cfg.rsi_pose), jnp.array(cfg.rsi_vel)
+        pose_noise = jax.random.uniform(
+            pose_key, (6,), minval=-pose_range, maxval=pose_range
+        )
+        vel_noise = jax.random.uniform(
+            vel_key, (6,), minval=-vel_range, maxval=vel_range
+        )
+        joint_noise = jax.random.uniform(
+            joint_key,
+            joint_pos.shape,
+            minval=-cfg.rsi_joint_pos,
+            maxval=cfg.rsi_joint_pos,
+        )
+    root_pos = motion.body_pos_w[frame, 0] + pose_noise[:3]
+    root_quat = mu.quat_mul(
+        mu.quat_from_euler_xyz(pose_noise[3], pose_noise[4], pose_noise[5]),
+        motion.body_quat_w[frame, 0],
     )
-    joint_pos = jnp.clip(joint_pos, joint_lowers, joint_uppers)
+    lin_vel = motion.body_lin_vel_w[frame, 0] + vel_noise[:3]
+    ang_vel = motion.body_ang_vel_w[frame, 0] + vel_noise[3:]
+    joint_pos = jnp.clip(joint_pos + joint_noise, joint_lowers, joint_uppers)
     qpos = jnp.concatenate([root_pos, root_quat, joint_pos])
     # Free-joint angular velocity is in the body frame
     ang_vel_b = mu.quat_apply_inverse(root_quat, ang_vel)
@@ -304,7 +317,7 @@ class TrackingEnv(Environment):
         model = self._randomizer.randomize_model(self._mjx_model, dr)
         frame = self._sampler.sample(failure_ema, frame_key)
         qpos, qvel = reference_state(
-            self._motion, frame, rsi_key, cfg, self._soft_lowers, self._soft_uppers
+            self._motion, frame, cfg, self._soft_lowers, self._soft_uppers, rsi_key
         )
         data = self._data_template.replace(qpos=qpos, qvel=qvel, ctrl=qpos[7:])
         data = mjx.forward(model, data)
