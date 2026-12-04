@@ -19,6 +19,7 @@ untracked/
 temp/
 .claude/
 motions/
+.ruff_cache/
 
 # Logging
 wandb/
