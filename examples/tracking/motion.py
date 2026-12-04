@@ -16,8 +16,7 @@ import jax.numpy as jnp
 import mujoco
 import numpy as np
 
-# TODO: rename this import
-import g1
+import g1_constants as g1
 
 FPS = 50.0
 

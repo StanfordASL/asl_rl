@@ -14,8 +14,7 @@ from asl_rl import ENV_AXIS, Environment, Observation
 from flax import struct
 from mujoco import mjx
 
-# local imports (TODO: rename some of these)
-import g1
+import g1_constants as g1
 import math_utils as mu
 from adaptive_sampling import AdaptiveSampler
 from domain_randomization import DomainRandomization, DomainRandomizer
