@@ -36,5 +36,5 @@ Note that LAFAN1 is a 30 Hz motion, but since our policy will run at 50 Hz, we'l
 
 ```
 # Remember to replace this with the actual path to your frax folder
-python examples/tracking/motion.py path/to/frax/data/lafan1_frax/dance1_subject1.npz motions/dance1_subject1.npz
+python examples/tracking/convert_frax_motion.py path/to/frax/data/lafan1_frax/dance1_subject1.npz motions/dance1_subject1.npz
 ```
