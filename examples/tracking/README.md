@@ -2,7 +2,7 @@
 
 This example reimplements [BeyondMimic](https://beyondmimic.github.io/), following the reference implementation in [MJLab](https://github.com/mujocolab/mjlab/tree/a982b2105607524dd5f3567e12ae6cbc325113de/src/mjlab/tasks/tracking). Check out these excellent resources for more info!
 
-This code is also ported from [amazon-far/safe_motion_tracking](https://github.com/amazon-far/safe_motion_tracking) (Apache-2.0). This repo was the first major project to use `asl-rl` for successful sim-to-real transfer on humanoids, including with added collision avoidance. Check out the code and paper to learn more!
+This code is also adapted from [amazon-far/safe_motion_tracking](https://github.com/amazon-far/safe_motion_tracking) (Apache-2.0). This repo was the first major project to use `asl-rl` for successful sim-to-real transfer on humanoids, including with added collision avoidance. Check out the code and paper to learn more!
 
 *Safety-Conditioned Motion Tracking for Humanoid Robots:*
 
