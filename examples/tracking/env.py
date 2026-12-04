@@ -109,7 +109,7 @@ def anchored_body_poses(
     anchor, and the same rigid transform is applied to every tracked body;
     heights and tilt come from the reference. This is the tracking target.
     """
-    anchor = g1.TRACKED_BODY_NAMES.index(g1.ANCHOR_BODY)
+    anchor = g1.ANCHOR_IDX
     ref_pos = motion.body_pos_w[frame]
     ref_quat = motion.body_quat_w[frame]
     ref_anchor_pos = ref_pos[anchor]
@@ -156,7 +156,7 @@ def anchor_orientation_6d(
     motion: MotionLoader, frame: jax.Array, robot_anchor_quat: jax.Array
 ) -> jax.Array:
     """Reference anchor orientation in the robot anchor frame, as 2 matrix columns."""
-    ref_quat = motion.body_quat_w[frame, g1.TRACKED_BODY_NAMES.index(g1.ANCHOR_BODY)]
+    ref_quat = motion.body_quat_w[frame, g1.ANCHOR_IDX]
     relative = mu.quat_mul(mu.quat_inv(robot_anchor_quat), ref_quat)
     return mu.matrix_from_quat(relative)[..., :2].reshape(-1)
 
@@ -257,11 +257,6 @@ class TrackingEnv(Environment):
 
         # The motion excludes the world body, so motion body j is model body j + 1
         self._body_ids = np.array([m.body(n).id for n in g1.TRACKED_BODY_NAMES])
-        self._anchor_idx = g1.TRACKED_BODY_NAMES.index(g1.ANCHOR_BODY)
-        self._anchor_id = m.body(g1.ANCHOR_BODY).id
-        self._ee_idx = np.array(
-            [g1.TRACKED_BODY_NAMES.index(n) for n in g1.EE_BODY_NAMES]
-        )
         self._body_rootid = jnp.array(m.body_rootid)
         self._linvel_adr = int(m.sensor(g1.LOCAL_LINVEL_SENSOR).adr[0])
         self._gyro_adr = int(m.sensor(g1.GYRO_SENSOR).adr[0])
@@ -355,7 +350,7 @@ class TrackingEnv(Environment):
 
         reasons = self._failures(next_state, frame)
         terminated = jnp.any(jnp.stack(list(reasons.values())))
-        terms = self._reward_terms(next_state, state.last_act, frame)
+        terms = self._reward_terms(next_state, frame, action, state.last_act)
         # mjlab scales rewards by dt; the clip guards against a diverged sim
         reward = jnp.nan_to_num(sum(terms.values()) * self.cfg.ctrl_dt)
         reward = jnp.clip(reward, -self.cfg.reward_clip, self.cfg.reward_clip)
@@ -399,10 +394,8 @@ class TrackingEnv(Environment):
 
     def _get_obs(self, state: TrackingState, frame, key) -> Observation:
         cfg, data = self.cfg, state.data
-        anchor_pos, anchor_quat = (
-            data.xpos[self._anchor_id],
-            data.xquat[self._anchor_id],
-        )
+        body_pos_w, body_quat_w = data.xpos[self._body_ids], data.xquat[self._body_ids]
+        anchor_pos, anchor_quat = body_pos_w[g1.ANCHOR_IDX], body_quat_w[g1.ANCHOR_IDX]
         ang_vel = data.sensordata[self._gyro_adr : self._gyro_adr + 3]
         lin_vel = data.sensordata[self._linvel_adr : self._linvel_adr + 3]
         joint_pos = data.qpos[7:] - self._default_pose
@@ -426,12 +419,11 @@ class TrackingEnv(Environment):
 
         # Privileged critic: clean terms, the anchor position error, base linear
         # velocity, and the tracked-body poses in the anchor frame
-        body_pos_w, body_quat_w = data.xpos[self._body_ids], data.xquat[self._body_ids]
         anchor_pos_b, _ = mu.subtract_frame_transforms(
             anchor_pos,
             anchor_quat,
-            self._motion.body_pos_w[frame, self._anchor_idx],
-            self._motion.body_quat_w[frame, self._anchor_idx],
+            self._motion.body_pos_w[frame, g1.ANCHOR_IDX],
+            self._motion.body_quat_w[frame, g1.ANCHOR_IDX],
         )
         body_pos_b, body_quat_b = mu.subtract_frame_transforms(
             jnp.broadcast_to(anchor_pos, body_pos_w.shape),
@@ -462,17 +454,13 @@ class TrackingEnv(Environment):
 
         return Observation(actor=clean(actor), critic=clean(critic))
 
-    def _reward_terms(self, state: TrackingState, last_act, frame) -> dict:
+    def _reward_terms(self, state: TrackingState, frame, action, prev_action) -> dict:
         """Weighted reward terms (summed, then scaled by ctrl_dt)."""
         cfg, data, motion = self.cfg, state.data, self._motion
-        action = state.last_act
-        anchor_pos, anchor_quat = (
-            data.xpos[self._anchor_id],
-            data.xquat[self._anchor_id],
-        )
-        ref_anchor_pos = motion.body_pos_w[frame, self._anchor_idx]
-        ref_anchor_quat = motion.body_quat_w[frame, self._anchor_idx]
         body_pos, body_quat = data.xpos[self._body_ids], data.xquat[self._body_ids]
+        anchor_pos, anchor_quat = body_pos[g1.ANCHOR_IDX], body_quat[g1.ANCHOR_IDX]
+        ref_anchor_pos = motion.body_pos_w[frame, g1.ANCHOR_IDX]
+        ref_anchor_quat = motion.body_quat_w[frame, g1.ANCHOR_IDX]
         target_pos, target_quat = anchored_body_poses(
             motion, frame, anchor_pos, anchor_quat
         )
@@ -520,14 +508,16 @@ class TrackingEnv(Environment):
                 ),
                 cfg.std_body_ang_vel,
             ),
-            "action_rate": cfg.w_action_rate * jnp.sum(jnp.square(action - last_act)),
+            "action_rate": cfg.w_action_rate
+            * jnp.sum(jnp.square(action - prev_action)),
             "joint_limit": cfg.w_joint_limit * joint_limit,
         }
 
     def _failures(self, state: TrackingState, frame) -> dict[str, jax.Array]:
         """Termination reasons (mjlab tracking terminations, plus NaN guard)."""
         cfg, data, motion = self.cfg, state.data, self._motion
-        anchor, ee = self._anchor_idx, self._ee_idx
+        anchor = g1.ANCHOR_IDX
+        ee = np.array(g1.EE_IDX)
         body_pos, body_quat = data.xpos[self._body_ids], data.xquat[self._body_ids]
         ref_anchor_pos = motion.body_pos_w[frame, anchor]
         ref_anchor_quat = motion.body_quat_w[frame, anchor]
@@ -552,7 +542,7 @@ class TrackingEnv(Environment):
     def _metrics(self, state: TrackingState, frame) -> dict[str, jax.Array]:
         """Unweighted tracking errors, for logging."""
         data, motion = state.data, self._motion
-        anchor = self._anchor_idx
+        anchor = g1.ANCHOR_IDX
         body_pos, body_quat = data.xpos[self._body_ids], data.xquat[self._body_ids]
         target_pos, target_quat = anchored_body_poses(
             motion, frame, body_pos[anchor], body_quat[anchor]

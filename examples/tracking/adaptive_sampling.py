@@ -15,13 +15,13 @@ class AdaptiveSampler:
     """Number of frames in the reference motion"""
     num_bins: int
     """Number of bins to divide the motion into"""
-    kernel_size: int = 3
+    kernel_size: int
     """Non-causal kernel window, in bins"""
-    kernel_decay: float = 0.8
+    kernel_decay: float
     """Non-causal kernel exponential decay"""
-    uniform_ratio: float = 0.1
+    uniform_ratio: float
     """Share of uniform sampling. 1.0 = fully uniform, 0.0 = fully failure-driven"""
-    ema_alpha: float = 0.001
+    ema_alpha: float
     """EMA smoothing factor for failure rate updates over time"""
     pool_axis: str | None = None
     """vmap axis to pool failure counts, typically asl_rl.ENV_AXIS. None: keep per-env stats"""

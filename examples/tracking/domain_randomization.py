@@ -24,36 +24,26 @@ class DomainRandomization:
 class DomainRandomizer:
     """Domain randomization for the tracking example"""
 
-    nu: int 
+    nu: int
     """Number of actuated joints"""
 
-    torso_body_id: int 
+    torso_body_id: int
     """ID of the torso body in the MuJoCo model (for CoM randomization)"""
 
     foot_geom_ids: tuple[int, ...]
     """IDs of the foot geoms in the MuJoCo model (for friction randomization)"""
 
-    enable: bool = True
-    """Whether to enable DR. Turn off for deterministic play/eval"""
-
-    com_offset_half: tuple[float, float, float] = (0.025, 0.05, 0.05)
+    com_offset_half: tuple[float, float, float]
     """Additive CoM offsets on the torso body, half-widths in XYZ, meters"""
-    
-    foot_friction_range: tuple[float, float] = (0.3, 1.2)
+
+    foot_friction_range: tuple[float, float]
     """Range of tangential friction values to sample from, for the foot geoms"""
 
-    encoder_bias_range: tuple[float, float] = (-0.01, 0.01)
+    encoder_bias_range: tuple[float, float]
     """Range of additive per-joint position bias to sample from, in radians"""
 
     def sample(self, key: jax.Array) -> DomainRandomization:
         """Sample one environment's DR parameters"""
-
-        if not self.enable:
-            return DomainRandomization(
-                com_offset=jnp.zeros(3),
-                foot_friction=jnp.zeros(()),
-                encoder_bias=jnp.zeros(self.nu),
-            )
 
         com_key, friction_key, bias_key = jax.random.split(key, 3)
         com_half = jnp.array(self.com_offset_half)
@@ -80,8 +70,6 @@ class DomainRandomizer:
 
     def randomize_model(self, model: mjx.Model, dr: DomainRandomization) -> mjx.Model:
         """Return a copy of the model with DR terms applied"""
-        if not self.enable:
-            return model
         foot_geom_ids = jnp.array(self.foot_geom_ids)
         body_ipos = model.body_ipos.at[self.torso_body_id].add(dr.com_offset)
         geom_friction = model.geom_friction.at[foot_geom_ids, 0].set(dr.foot_friction)
