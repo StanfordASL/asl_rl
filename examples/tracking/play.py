@@ -1,8 +1,4 @@
-"""Visualize a trained motion tracking policy in the MuJoCo viewer
-
-Runs the policy on CPU with plain MuJoCo (no randomization, noise, pushes, or
-actuation delay), restarting from the first frame whenever the motion ends.
-"""
+"""Visualize a trained motion tracking policy in MuJoCo (CPU)"""
 
 import os
 
@@ -26,7 +22,12 @@ import numpy as np
 from asl_rl import latest_checkpoint, load_policy
 
 import g1_constants as g1
-from env import TrackingConfig, actor_observation, anchor_orientation_6d, reference_state
+from env import (
+    TrackingConfig,
+    actor_observation,
+    anchor_orientation_6d,
+    reference_state,
+)
 from motion import MotionLoader
 
 
@@ -35,16 +36,19 @@ def main():
     parser.add_argument("--motion-file", type=str, required=True)
     parser.add_argument("--checkpoint", type=str, help="Default: latest in log dir")
     parser.add_argument("--log-dir", type=str, help="Default: logs/<motion>-tracking")
+    parser.add_argument("--sim-dt", type=float, default=0.001)
     args = parser.parse_args()
 
     # Same defaults as train.py
     repo_dir = Path(__file__).parent.parent.parent
-    log_dir = args.log_dir or repo_dir / "logs" / f"{Path(args.motion_file).stem}-tracking"
+    log_dir = (
+        args.log_dir or repo_dir / "logs" / f"{Path(args.motion_file).stem}-tracking"
+    )
     checkpoint_path = args.checkpoint or latest_checkpoint(log_dir)
     policy, obs_dim = load_policy(checkpoint_path)
     print(f"Loaded policy from {checkpoint_path}")
 
-    cfg = TrackingConfig(motion_file=args.motion_file)
+    cfg = TrackingConfig(motion_file=args.motion_file, sim_dt=args.sim_dt)
     m = mujoco.MjModel.from_xml_path(str(g1.SCENE_XML))
     m.opt.timestep = cfg.sim_dt
     m.opt.iterations = cfg.solver_iterations
@@ -68,14 +72,19 @@ def main():
             motion, frame, anchor_ori, gyro, joint_pos, joint_vel, last_action
         )
         assert obs.shape == (obs_dim,), "Obs layout doesn't match checkpoint"
+        obs = jnp.clip(jnp.nan_to_num(obs), -cfg.obs_clip, cfg.obs_clip)
         return policy(obs.astype(jnp.float32))
 
     # Start exactly on the reference (RSI noise off)
-    no_rsi = dataclasses.replace(cfg, rsi_pose=(0.0,) * 6, rsi_vel=(0.0,) * 6, rsi_joint_pos=0.0)
+    no_rsi = dataclasses.replace(
+        cfg, rsi_pose=(0.0,) * 6, rsi_vel=(0.0,) * 6, rsi_joint_pos=0.0
+    )
     lowers, uppers = m.jnt_range[1:].T
 
     def reset():
-        qpos, qvel = reference_state(motion, 0, jax.random.key(0), no_rsi, lowers, uppers)
+        qpos, qvel = reference_state(
+            motion, 0, jax.random.key(0), no_rsi, lowers, uppers
+        )
         mujoco.mj_resetData(m, d)
         d.qpos[:], d.qvel[:] = qpos, qvel
         mujoco.mj_forward(m, d)
