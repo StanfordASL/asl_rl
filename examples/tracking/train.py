@@ -1,5 +1,4 @@
 import argparse
-import dataclasses
 
 from pathlib import Path
 
@@ -62,8 +61,11 @@ def main():
     wandb_project = "asl-rl-tracking"
     run_name = f"{motion_name}-tracking"
 
-    logger = Logger(project=wandb_project, cfg=cfg, name=run_name)
-    logger.run.config.update({"env": dataclasses.asdict(env.cfg)})
+    logger = Logger(
+        project=wandb_project,
+        name=run_name,
+        config={"ppo": cfg, "env": env.cfg},
+    )
     runner = OnPolicyRunner(env, cfg, log_dir=args.log_dir, logger=logger)
     if args.checkpoint:
         runner.load(args.checkpoint)
