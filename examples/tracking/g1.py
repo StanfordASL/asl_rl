@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-ASSETS_DIR = Path(__file__).resolve().parents[2] / "assets" / "unitree_g1"
+ASSETS_DIR = Path(__file__).resolve().parents[1] / "assets" / "unitree_g1"
 SCENE_XML = ASSETS_DIR / "scene_flat.xml"
 
 # Pelvis IMU sensors.
