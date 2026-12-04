@@ -94,32 +94,6 @@ def yaw_quat(quat: jax.Array) -> jax.Array:
     return normalize(quat_yaw)
 
 
-def projected_yaw_quat(quat: jax.Array, x_axis_xy_threshold: float = 0.1) -> jax.Array:
-    """Level yaw-only quaternion built from a frame's *horizontal heading*.
-
-    Unlike :func:`yaw_quat` (which reads the yaw Euler angle and is degenerate at
-    pitch = +/-90 deg), the heading is taken from the frame's x-axis projected onto
-    the ground plane, falling back to the projected z-axis when the x-axis points
-    nearly straight up or down. The fallback's sign is flipped with the x-axis'
-    vertical component so the heading stays continuous as the frame tumbles
-    through vertical -- which is what makes a yaw-projected local frame usable
-    during flips, cartwheels and ground rolls (MimicLite ``projected_yaw_quat``).
-    """
-    x_axis = quat_apply(quat, jnp.array([1.0, 0.0, 0.0]))
-    z_axis = quat_apply(quat, jnp.array([0.0, 0.0, 1.0]))
-    x_axis_xy = x_axis[..., :2]
-    z_axis_xy = z_axis[..., :2]
-    z_heading_xy = jnp.where(x_axis[..., 2:3] < 0.0, z_axis_xy, -z_axis_xy)
-    heading_xy = jnp.where(
-        jnp.linalg.norm(x_axis_xy, axis=-1, keepdims=True) > x_axis_xy_threshold,
-        x_axis_xy,
-        z_heading_xy,
-    )
-    yaw = jnp.arctan2(heading_xy[..., 1], heading_xy[..., 0])
-    zeros = jnp.zeros_like(yaw)
-    return jnp.stack([jnp.cos(yaw / 2), zeros, zeros, jnp.sin(yaw / 2)], axis=-1)
-
-
 def axis_angle_from_quat(quat: jax.Array, eps: float = 1.0e-6) -> jax.Array:
     """Convert a (w, x, y, z) quaternion to an axis-angle (rotation vector)."""
     # Make the scalar part non-negative for the shortest rotation.
