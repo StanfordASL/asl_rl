@@ -18,6 +18,7 @@ MUJOCO_LOG.TXT
 untracked/
 temp/
 .claude/
+motions/
 
 # Logging
 wandb/
