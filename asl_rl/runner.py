@@ -5,6 +5,7 @@ from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
+import flax.linen as nn
 import numpy as np
 from flax import serialization
 from flax.training.train_state import TrainState
@@ -16,6 +17,7 @@ from asl_rl.env import (
     DEVICE_AXIS,
     LOG_INFO_KEYS,
     AutoResetWrapper,
+    Environment,
     LogWrapper,
     Observation,
     VecEnv,
@@ -156,11 +158,11 @@ def _compute_metrics(
 class OnPolicyRunner:
     def __init__(
         self,
-        env: Any,
+        env: Environment,
         cfg: PPOConfig,
+        network: nn.Module,
         log_dir: str | os.PathLike,
         logger: Any = None,  # anything with log(data, step) and save(path)
-        network: Any | None = None,
     ):
         self.env = env
         self.cfg = cfg
@@ -224,19 +226,10 @@ class OnPolicyRunner:
             lambda x: jnp.zeros(x.shape[1:], x.dtype), batch_obs
         )
 
-        # Allow for passing custom network. Expects call structure:
-        # (actor_obs, critic_obs) -> (action_mean, action_std, value), a diagonal
-        # Gaussian policy with mean/std of shape (..., action_dim)
-        if network is None:
-            # Otherwise, just use our standard actor/critic structure
-            network = ActorCritic(
-                action_dim=self.action_dim,
-                actor_hidden_dims=self.cfg.actor_hidden_dims,
-                critic_hidden_dims=self.cfg.critic_hidden_dims,
-                activation=self.cfg.activation,
-                init_std=self.cfg.init_std,
-            )
         self.network = network
+        if isinstance(network, ActorCritic):
+            assert network.action_dim == env.action_dim
+        self.network_spec = network.to_dict() if type(network) is ActorCritic else None
 
         self.optimizer = make_optimizer(self.cfg)
 
@@ -508,6 +501,7 @@ class OnPolicyRunner:
             "iter": iteration,
             "obs_shapes": self.obs_shapes,
             "cfg": self.cfg.to_dict(),
+            "network": self.network_spec,
         }
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         with open(path, "wb") as f:

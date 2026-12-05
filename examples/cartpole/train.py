@@ -1,9 +1,7 @@
 import argparse
 from pathlib import Path
 
-from config import get_config
-
-from asl_rl import OnPolicyRunner
+from asl_rl import ActorCritic, OnPolicyRunner, PPOConfig
 
 
 def make_env(backend, swing_up):
@@ -27,14 +25,39 @@ def main():
     parser.add_argument("--swing-up", action="store_true", help="Start hanging down")
     args = parser.parse_args()
 
-    cfg = get_config()
+    ppo_cfg = PPOConfig(
+        num_envs=1024,
+        num_steps_per_env=32,
+        update_epochs=4,
+        num_minibatches=4,
+        learning_rate=5e-4,
+        gamma=0.95,
+        lam=0.95,
+        clip_param=0.2,
+        entropy_coef=0.01,
+        value_loss_coef=1.0,
+        max_grad_norm=0.5,
+        use_clipped_value_loss=True,
+        obs_normalization=False,
+        save_interval=50,
+        seed=42,
+        log_interval=10,
+    )
+
     env = make_env(args.backend, args.swing_up)
     task = "cartpole_swingup" if args.swing_up else "cartpole"
 
-    # Initialize runner with log output directory
+    network = ActorCritic(
+        action_dim=env.action_dim,
+        actor_hidden_dims=(64, 64),
+        critic_hidden_dims=(64, 64),
+        activation="elu",
+        init_std=1.0,
+    )
+
     repo_dir = Path(__file__).parent.parent.parent
     log_dir = repo_dir / "logs" / f"{task}_{args.backend}"
-    runner = OnPolicyRunner(env, cfg, log_dir=log_dir)
+    runner = OnPolicyRunner(env, ppo_cfg, network, log_dir=log_dir)
 
     num_iterations = 250
     print(f"Starting training for {num_iterations} iterations...")

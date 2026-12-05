@@ -38,15 +38,14 @@ def load_policy(
     cfg = save["cfg"]
     params = jax.tree_util.tree_map(jnp.asarray, save["params"])
 
-    # Can pass custom network structure, otherwise rebuilds our
-    # default actor critic structure
     if network is None:
-        network = ActorCritic(
-            action_dim=int(params["log_std"].shape[0]),
-            actor_hidden_dims=cfg["actor_hidden_dims"],
-            critic_hidden_dims=cfg["critic_hidden_dims"],
-            activation=cfg["activation"],
-        )
+        spec = save.get("network")
+        if spec is None:
+            raise ValueError(
+                f"{checkpoint_path} was trained with a custom network; "
+                "pass it to load_policy(network=...)"
+            )
+        network = ActorCritic.from_dict(spec)
 
     normalizer = NormalizerState(
         mean=jnp.asarray(save["normalizer"]["mean"]["actor"]),

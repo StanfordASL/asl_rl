@@ -3,7 +3,7 @@ from pathlib import Path
 
 from env import TrackingConfig, TrackingEnv
 
-from asl_rl import OnPolicyRunner, PPOConfig
+from asl_rl import ActorCritic, OnPolicyRunner, PPOConfig
 from asl_rl.wandb_utils import Logger
 
 
@@ -23,10 +23,6 @@ def get_config(num_envs: int, num_gpus: int, seed: int) -> PPOConfig:
         entropy_coef=0.005,
         value_loss_coef=1.0,
         use_clipped_value_loss=True,
-        actor_hidden_dims=(512, 256, 128),
-        critic_hidden_dims=(512, 256, 128),
-        activation="elu",
-        init_std=1.0,
         obs_normalization=True,
         save_interval=500,
         seed=seed,
@@ -54,6 +50,13 @@ def main():
     motion_name = Path(args.motion_file).stem
 
     cfg = get_config(args.num_envs, args.num_gpus, args.seed)
+    network = ActorCritic(
+        action_dim=env.action_dim,
+        actor_hidden_dims=(512, 256, 128),
+        critic_hidden_dims=(512, 256, 128),
+        activation="elu",
+        init_std=1.0,
+    )
 
     # We'll use wandb for this example, as training takes a while
     wandb_project = "asl-rl-tracking"
@@ -62,11 +65,11 @@ def main():
     logger = Logger(
         project=wandb_project,
         name=run_name,
-        config={"ppo": cfg, "env": env.cfg},
+        config={"ppo": cfg, "network": network.to_dict(), "env": env.cfg},
     )
     repo_dir = Path(__file__).parent.parent.parent
     log_dir = args.log_dir or repo_dir / "logs" / run_name
-    runner = OnPolicyRunner(env, cfg, log_dir=log_dir, logger=logger)
+    runner = OnPolicyRunner(env, cfg, network, log_dir=log_dir, logger=logger)
     if args.checkpoint:
         runner.load(args.checkpoint)
     runner.learn(args.iterations)

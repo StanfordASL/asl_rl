@@ -1,4 +1,3 @@
-from collections.abc import Sequence
 from dataclasses import asdict, dataclass, fields
 from typing import Any, Literal
 
@@ -45,17 +44,6 @@ class PPOConfig:
     use_clipped_value_loss: bool = True
     """Whether to clip the value function / critic update (mirroring the policy / actor)"""
 
-    # Network
-    # TODO decide if these config values should be separate from the rest of these
-    actor_hidden_dims: Sequence[int] = (64, 64)
-    """Actor MLP hidden dimensions"""
-    critic_hidden_dims: Sequence[int] = (64, 64)
-    """Critic MLP hidden dimensions"""
-    activation: Literal["elu", "relu", "tanh"] = "elu"
-    """MLP activation function. Currently, one of 'elu', 'relu', or 'tanh'"""
-    init_std: float = 1.0
-    """Initial standard deviation for the Gaussian policy"""
-
     # Misc
     obs_normalization: bool = False
     """Whether to normalize the observations"""
@@ -70,7 +58,6 @@ class PPOConfig:
 
     def __post_init__(self):
         assert self.schedule in ("fixed", "adaptive"), self.schedule
-        assert self.activation in ("elu", "relu", "tanh"), self.activation
         assert self.num_envs >= 1
         assert self.num_steps_per_env >= 1
         assert self.update_epochs >= 1

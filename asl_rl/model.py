@@ -1,4 +1,6 @@
+import dataclasses
 from collections.abc import Callable, Sequence
+from typing import Any
 
 import flax.linen as nn
 import jax.numpy as jnp
@@ -13,6 +15,19 @@ class ActorCritic(nn.Module):
     critic_hidden_dims: Sequence[int] = (64, 64)
     activation: str = "elu"
     init_std: float = 1.0
+
+    def to_dict(self) -> dict[str, Any]:
+        # Save attributes via flax's handling of modules as dataclasses,
+        # skipping flax internal fields
+        return {
+            f.name: getattr(self, f.name)
+            for f in dataclasses.fields(self)
+            if f.name not in ("parent", "name")
+        }
+
+    @classmethod
+    def from_dict(cls, spec: dict[str, Any]) -> "ActorCritic":
+        return cls(**spec)
 
     def _mlp(
         self, x: jnp.ndarray, act_fn: Callable, hidden_dims: Sequence[int]
