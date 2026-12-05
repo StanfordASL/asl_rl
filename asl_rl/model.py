@@ -16,19 +16,6 @@ class ActorCritic(nn.Module):
     activation: str = "elu"
     init_std: float = 1.0
 
-    def to_dict(self) -> dict[str, Any]:
-        # Save attributes via flax's handling of modules as dataclasses,
-        # skipping flax internal fields
-        return {
-            f.name: getattr(self, f.name)
-            for f in dataclasses.fields(self)
-            if f.name not in ("parent", "name")
-        }
-
-    @classmethod
-    def from_dict(cls, spec: dict[str, Any]) -> "ActorCritic":
-        return cls(**spec)
-
     def _mlp(
         self, x: jnp.ndarray, act_fn: Callable, hidden_dims: Sequence[int]
     ) -> jnp.ndarray:
@@ -76,3 +63,18 @@ class ActorCritic(nn.Module):
         value = jnp.squeeze(value, axis=-1)
 
         return action_mean, action_std, value
+
+    # Helpers #
+
+    def to_dict(self) -> dict[str, Any]:
+        # Save attributes via flax's handling of modules as dataclasses,
+        # skipping flax internal fields
+        return {
+            f.name: getattr(self, f.name)
+            for f in dataclasses.fields(self)
+            if f.name not in ("parent", "name")
+        }
+
+    @classmethod
+    def from_dict(cls, spec: dict[str, Any]) -> "ActorCritic":
+        return cls(**spec)
