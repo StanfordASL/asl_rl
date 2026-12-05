@@ -38,7 +38,7 @@ def load_policy(
     cfg = save["cfg"]
     params = jax.tree_util.tree_map(jnp.asarray, save["params"])
 
-    # Can pass custom network stucture, otherwise rebuilds our 
+    # Can pass custom network structure, otherwise rebuilds our
     # default actor critic structure
     if network is None:
         network = ActorCritic(
