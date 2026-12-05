@@ -205,6 +205,19 @@ def body_vel_w(data: mjx.Data, body_ids, body_rootid) -> tuple[jax.Array, jax.Ar
     return lin, cvel[:, :3]
 
 
+def sq_dist(a: jax.Array, b: jax.Array) -> jax.Array:
+    return jnp.sum(jnp.square(a - b), axis=-1)
+
+
+def sq_ori_err(q1: jax.Array, q2: jax.Array) -> jax.Array:
+    return mu.quat_error_magnitude(q1, q2) ** 2
+
+
+def exp_reward(err: jax.Array, weight: float, std: float) -> jax.Array:
+    """weight * exp(-mean(err) / std^2); err is a squared error."""
+    return weight * jnp.exp(-jnp.mean(err) / std**2)
+
+
 @struct.dataclass
 class TrackingState:
     data: mjx.Data
@@ -439,50 +452,43 @@ class TrackingEnv(Environment):
         )
         lin_vel, ang_vel = body_vel_w(data, self._body_ids, self._body_rootid)
 
-        def kernel(error, std):
-            return jnp.exp(-error / std**2)
-
         qpos = data.qpos[7:]
         joint_limit = jnp.sum(
             jnp.clip(self._soft_lowers - qpos, min=0.0)
             + jnp.clip(qpos - self._soft_uppers, min=0.0)
         )
         return {
-            "root_pos": cfg.w_root_pos
-            * kernel(
-                jnp.sum(jnp.square(ref_anchor_pos - anchor_pos)), cfg.std_root_pos
+            "root_pos": exp_reward(
+                sq_dist(ref_anchor_pos, anchor_pos),
+                cfg.w_root_pos,
+                cfg.std_root_pos,
             ),
-            "root_ori": cfg.w_root_ori
-            * kernel(
-                mu.quat_error_magnitude(ref_anchor_quat, anchor_quat) ** 2,
+            "root_ori": exp_reward(
+                sq_ori_err(ref_anchor_quat, anchor_quat),
+                cfg.w_root_ori,
                 cfg.std_root_ori,
             ),
-            "body_pos": cfg.w_body_pos
-            * kernel(
-                jnp.mean(jnp.sum(jnp.square(target_pos - body_pos), -1)),
+            "body_pos": exp_reward(
+                sq_dist(target_pos, body_pos),
+                cfg.w_body_pos,
                 cfg.std_body_pos,
             ),
-            "body_ori": cfg.w_body_ori
-            * kernel(
-                jnp.mean(mu.quat_error_magnitude(target_quat, body_quat) ** 2),
+            "body_ori": exp_reward(
+                sq_ori_err(target_quat, body_quat),
+                cfg.w_body_ori,
                 cfg.std_body_ori,
             ),
-            "body_lin_vel": cfg.w_body_lin_vel
-            * kernel(
-                jnp.mean(
-                    jnp.sum(jnp.square(motion.body_lin_vel_w[frame] - lin_vel), -1)
-                ),
+            "body_lin_vel": exp_reward(
+                sq_dist(motion.body_lin_vel_w[frame], lin_vel),
+                cfg.w_body_lin_vel,
                 cfg.std_body_lin_vel,
             ),
-            "body_ang_vel": cfg.w_body_ang_vel
-            * kernel(
-                jnp.mean(
-                    jnp.sum(jnp.square(motion.body_ang_vel_w[frame] - ang_vel), -1)
-                ),
+            "body_ang_vel": exp_reward(
+                sq_dist(motion.body_ang_vel_w[frame], ang_vel),
+                cfg.w_body_ang_vel,
                 cfg.std_body_ang_vel,
             ),
-            "action_rate": cfg.w_action_rate
-            * jnp.sum(jnp.square(action - prev_action)),
+            "action_rate": cfg.w_action_rate * sq_dist(action, prev_action),
             "joint_limit": cfg.w_joint_limit * joint_limit,
         }
 
