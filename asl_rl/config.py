@@ -60,7 +60,7 @@ class PPOConfig:
     obs_normalization: bool = False
     """Whether to normalize the observations"""
     save_interval: int = 100
-    """Number of iterations between checkpoints"""
+    """Number of iterations between checkpoints. 0 = save only at end of training"""
     log_interval: int = 1
     """Number of iterations between metrics logging"""
     seed: int = 42
@@ -77,6 +77,7 @@ class PPOConfig:
         assert self.num_minibatches >= 1
         assert self.num_devices >= 1
         assert self.log_interval >= 1
+        assert self.save_interval >= 0
         assert self.lr_min <= self.lr_max
         assert self.num_envs % self.num_devices == 0
         num_envs_per_device = self.num_envs // self.num_devices

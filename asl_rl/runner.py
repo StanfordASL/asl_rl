@@ -408,7 +408,6 @@ class OnPolicyRunner:
 
         interval_start = time.time()
         iters_since_log = 0
-        should_save = False
         for iteration in range(first_iteration, last_iteration + 1):
             (
                 train_state,
@@ -427,9 +426,7 @@ class OnPolicyRunner:
             )
             iters_since_log += 1
 
-            should_save = (
-                self.cfg.save_interval > 0 and iteration % self.cfg.save_interval == 0
-            )
+            should_save = self._is_save_iteration(iteration)
             if (
                 iters_since_log >= self.cfg.log_interval
                 or iteration == last_iteration
@@ -456,13 +453,17 @@ class OnPolicyRunner:
         self.key = training_key
 
         # Final save, unless the last iteration already landed on a save interval
-        if not should_save:
+        if not self._is_save_iteration(last_iteration):
             self.save(
                 os.path.join(self.log_dir, f"model_{last_iteration}.pkl"),
                 train_state,
                 normalizer_state,
                 last_iteration,
             )
+
+    def _is_save_iteration(self, iteration: int) -> bool:
+        interval = self.cfg.save_interval
+        return interval > 0 and iteration % interval == 0
 
     def _log(
         self,
