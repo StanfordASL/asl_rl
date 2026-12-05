@@ -23,7 +23,7 @@ from asl_rl.env import (
     VecEnv,
 )
 from asl_rl.model import ActorCritic
-from asl_rl.normalizer import init_normalizer, normalize_obs, update_normalizer
+from asl_rl.normalizer import Normalizer
 from asl_rl.ppo import (
     Batch,
     calculate_gae,
@@ -53,7 +53,7 @@ def _collect_rollout(
     apply_fn: Any,  # network.apply
     step_fn: Any,  # vec_env.step
     params: Any,
-    normalizer_state: Any,
+    normalizer: Any,
     env_state: Any,
     last_obs: Any,
     key: jax.Array,
@@ -67,9 +67,7 @@ def _collect_rollout(
     def _env_step(carry, step_key):
         env_state, last_obs = carry
 
-        norm_obs = (
-            normalize_obs(normalizer_state, last_obs) if obs_normalization else last_obs
-        )
+        norm_obs = normalizer.normalize(last_obs) if obs_normalization else last_obs
 
         # Query policy distribution and sample actions
         action_key, env_key = jax.random.split(step_key)
@@ -244,7 +242,7 @@ class OnPolicyRunner:
         )
 
         # Initialize observation normalizer (one running mean/var per obs leaf)
-        self.normalizer_state = init_normalizer(obs_template)
+        self.normalizer = Normalizer.create(obs_template)
         # Saved with checkpoints so inference can build inputs for any network
         self.obs_shapes = {k: tuple(v.shape) for k, v in obs_template._asdict().items()}
         self.current_learning_iteration = 0
@@ -254,7 +252,7 @@ class OnPolicyRunner:
     def _build_update_step(self):
         num_devices = self.num_devices
 
-        def update_step(train_state, normalizer_state, env_state, last_obs, key, ctx):
+        def update_step(train_state, normalizer, env_state, last_obs, key, ctx):
             next_key, local_key = jax.random.split(key)
             # Maintain randomness across devices even though the key is replicated
             local_key = jax.random.fold_in(local_key, jax.lax.axis_index(DEVICE_AXIS))
@@ -265,7 +263,7 @@ class OnPolicyRunner:
                 self.network.apply,
                 self.vec_env.step,
                 train_state.params,
-                normalizer_state,
+                normalizer,
                 env_state,
                 last_obs,
                 rollout_key,
@@ -277,9 +275,7 @@ class OnPolicyRunner:
 
             # Calculate advantages & returns, bootstrapping from the final obs
             norm_last_obs = (
-                normalize_obs(normalizer_state, next_obs)
-                if self.obs_normalization
-                else next_obs
+                normalizer.normalize(next_obs) if self.obs_normalization else next_obs
             )
             _, _, last_val = self.network.apply(
                 {"params": train_state.params},
@@ -298,7 +294,7 @@ class OnPolicyRunner:
 
             batch = Batch(
                 obs=(
-                    normalize_obs(normalizer_state, rollout.obs)
+                    normalizer.normalize(rollout.obs)
                     if self.obs_normalization
                     else rollout.obs
                 ),
@@ -326,13 +322,13 @@ class OnPolicyRunner:
                 flat_obs = jax.tree_util.tree_map(
                     lambda x: x.reshape(-1, x.shape[-1]), rollout.obs
                 )
-                new_normalizer_state = update_normalizer(normalizer_state, flat_obs)
+                new_normalizer = normalizer.update(flat_obs)
             else:
-                new_normalizer_state = normalizer_state
+                new_normalizer = normalizer
 
             return (
                 train_state,
-                new_normalizer_state,
+                new_normalizer,
                 next_env_state,
                 next_obs,
                 next_key,
@@ -369,18 +365,18 @@ class OnPolicyRunner:
         self.key, training_key = jax.random.split(self.key)
 
         # Replicate params / optimizer / normalizer state / key across the mesh.
-        train_state, normalizer_state = jax.tree.map(
-            jnp.copy, (self.train_state, self.normalizer_state)
+        train_state, normalizer = jax.tree.map(
+            jnp.copy, (self.train_state, self.normalizer)
         )
         train_state = jax.device_put(train_state, self.replicated)
-        normalizer_state = jax.device_put(normalizer_state, self.replicated)
+        normalizer = jax.device_put(normalizer, self.replicated)
         training_key = jax.device_put(training_key, self.replicated)
 
         print("Compiling training loop...")
         start_compile = time.time()
         compiled_update = self._update_step.lower(
             train_state,
-            normalizer_state,
+            normalizer,
             env_state,
             last_obs,
             training_key,
@@ -402,14 +398,14 @@ class OnPolicyRunner:
         for iteration in range(first_iteration, last_iteration + 1):
             (
                 train_state,
-                normalizer_state,
+                normalizer,
                 env_state,
                 last_obs,
                 training_key,
                 metrics,
             ) = compiled_update(
                 train_state,
-                normalizer_state,
+                normalizer,
                 env_state,
                 last_obs,
                 training_key,
@@ -435,13 +431,13 @@ class OnPolicyRunner:
                 self.save(
                     os.path.join(self.log_dir, f"model_{iteration}.pkl"),
                     train_state,
-                    normalizer_state,
+                    normalizer,
                     iteration,
                 )
                 interval_start = time.time()
 
         self.train_state = train_state
-        self.normalizer_state = normalizer_state
+        self.normalizer = normalizer
         self.current_learning_iteration = last_iteration
         self.key = training_key
 
@@ -450,7 +446,7 @@ class OnPolicyRunner:
             self.save(
                 os.path.join(self.log_dir, f"model_{last_iteration}.pkl"),
                 train_state,
-                normalizer_state,
+                normalizer,
                 last_iteration,
             )
 
@@ -486,7 +482,7 @@ class OnPolicyRunner:
         self,
         path: str,
         train_state: TrainState,
-        normalizer_state: Any,
+        normalizer: Any,
         iteration: int,
     ):
         opt_state = jax.tree_util.tree_map(np.asarray, train_state.opt_state)
@@ -494,7 +490,7 @@ class OnPolicyRunner:
             "params": jax.tree_util.tree_map(np.asarray, train_state.params),
             "opt_state": serialization.to_state_dict(opt_state),
             "normalizer": serialization.to_state_dict(
-                jax.tree_util.tree_map(np.asarray, normalizer_state)
+                jax.tree_util.tree_map(np.asarray, normalizer)
             ),
             "iter": iteration,
             "obs_shapes": self.obs_shapes,
@@ -519,10 +515,10 @@ class OnPolicyRunner:
         opt_state = jax.tree_util.tree_map(jnp.asarray, opt_state)
         self.train_state = self.train_state.replace(params=params, opt_state=opt_state)
 
-        normalizer_state = serialization.from_state_dict(
-            self.normalizer_state, save_dict["normalizer"]
+        normalizer = serialization.from_state_dict(
+            self.normalizer, save_dict["normalizer"]
         )
-        self.normalizer_state = jax.tree_util.tree_map(jnp.asarray, normalizer_state)
+        self.normalizer = jax.tree_util.tree_map(jnp.asarray, normalizer)
         self.current_learning_iteration = save_dict["iter"]
         # Fresh RNG stream per resume point
         self.key = jax.random.fold_in(self.key, self.current_learning_iteration)

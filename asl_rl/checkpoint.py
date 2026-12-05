@@ -10,7 +10,7 @@ import jax
 import jax.numpy as jnp
 
 from asl_rl.model import ActorCritic
-from asl_rl.normalizer import NormalizerState, normalize_obs
+from asl_rl.normalizer import Normalizer
 
 
 def checkpoint_iteration(path: str) -> int:
@@ -47,7 +47,7 @@ def load_policy(
             )
         network = ActorCritic.from_dict(spec)
 
-    normalizer = NormalizerState(
+    normalizer = Normalizer(
         mean=jnp.asarray(save["normalizer"]["mean"]["actor"]),
         var=jnp.asarray(save["normalizer"]["var"]["actor"]),
         count=jnp.asarray(save["normalizer"]["count"]),
@@ -58,7 +58,7 @@ def load_policy(
 
     def policy(obs: jax.Array) -> jax.Array:
         if normalize:
-            obs = normalize_obs(normalizer, obs)
+            obs = normalizer.normalize(obs)
         mean, _, _ = network.apply({"params": params}, obs, critic_dummy)
         return mean
 

@@ -3,7 +3,7 @@ import onnx
 from onnx import TensorProto, helper, numpy_helper
 
 from asl_rl.model import ActorCritic
-from asl_rl.normalizer import NORMALIZATION_EPS, NormalizerState
+from asl_rl.normalizer import NORMALIZATION_EPS, Normalizer
 
 OPSET = 13
 BATCH_DIM = "N"  # symbolic batch dimension in the ONNX graph
@@ -14,7 +14,7 @@ def export_to_onnx(
     model: ActorCritic,
     params: dict,
     path: str,
-    normalizer: NormalizerState = None,
+    normalizer: Normalizer = None,
     input_name: str = "obs",
 ) -> onnx.ModelProto:
 
@@ -83,7 +83,7 @@ def export_to_onnx(
 
 
 def _normalization_nodes(
-    normalizer: NormalizerState, input_name: str
+    normalizer: Normalizer, input_name: str
 ) -> tuple[list[onnx.NodeProto], list[onnx.TensorProto], str]:
     mean = np.asarray(normalizer.mean, np.float32)
     inv_std = (
