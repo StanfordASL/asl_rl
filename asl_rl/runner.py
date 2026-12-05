@@ -12,7 +12,14 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
 from asl_rl.config import PPOConfig
-from asl_rl.env import DEVICE_AXIS, AutoResetWrapper, LogWrapper, Observation, VecEnv
+from asl_rl.env import (
+    DEVICE_AXIS,
+    LOG_INFO_KEYS,
+    AutoResetWrapper,
+    LogWrapper,
+    Observation,
+    VecEnv,
+)
 from asl_rl.model import ActorCritic
 from asl_rl.normalizer import init_normalizer, normalize_obs, update_normalizer
 from asl_rl.ppo import (
@@ -26,15 +33,6 @@ from asl_rl.ppo import (
 )
 from asl_rl.utils import replicate_attrs
 
-# Theses keys are used by the LogWrapper in env.py
-_PROTECTED_INFO_KEYS = frozenset(
-    {
-        "returned_episode",
-        "returned_episode_returns",
-        "returned_episode_lengths",
-        "timestep",
-    }
-)
 
 
 class Transition(NamedTuple):
@@ -111,9 +109,9 @@ def _compute_metrics(
 ) -> dict[str, jnp.ndarray]:
     """Training metrics for one iteration, reduced across devices."""
     # Extract completed episode statistics
-    completed_mask = rollout.info["returned_episode"]
-    completed_returns = rollout.info["returned_episode_returns"]
-    completed_lengths = rollout.info["returned_episode_lengths"]
+    completed_mask = rollout.info["episode_done"]
+    completed_returns = rollout.info["episode_return"]
+    completed_lengths = rollout.info["episode_length"]
 
     # Core metrics: Note: some are summed over devices, others are averaged
     # scale handles the cross-device averaging, assuming psum is next
@@ -132,7 +130,7 @@ def _compute_metrics(
     custom_metrics = {
         k: jnp.mean(rollout.info[k]) * scale
         for k in rollout.info
-        if k not in _PROTECTED_INFO_KEYS
+        if k not in LOG_INFO_KEYS
     }
     # Handle metrics reduction across devices
     metrics = core_metrics | custom_metrics

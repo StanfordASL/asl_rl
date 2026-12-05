@@ -54,43 +54,32 @@ class Environment:
         raise NotImplementedError
 
 
+# Info keys written by LogWrapper; envs must not use them
+LOG_INFO_KEYS = frozenset({"episode_done", "episode_return", "episode_length"})
+
+
 @struct.dataclass
 class LogWrapperState:
     env_state: Any
-    episode_returns: float
-    episode_lengths: int
-    returned_episode_returns: float
-    returned_episode_lengths: int
-    timestep: int
+    episode_return: float
+    episode_length: int
 
 
 class LogWrapper:
+    # Tracks per-episode return and length
+    # Note: in the runner, we assume this sits inside the AutoResetWrapper
     def __init__(self, env: Environment):
         self._env = env
 
-    @staticmethod
-    def _fresh_wrapper_state(env_state: State) -> LogWrapperState:
-        # Helper function to create a fresh wrapper with reset logs
-        return LogWrapperState(
-            env_state=env_state,
-            episode_returns=jnp.float32(0.0),
-            episode_lengths=0,
-            returned_episode_returns=jnp.float32(0.0),
-            returned_episode_lengths=0,
-            timestep=0,
-        )
-
     def reset(self, key: jax.Array, ctx=None) -> tuple[Observation, LogWrapperState]:
         obs, env_state = self._env.reset(key, ctx)
-        state = self._fresh_wrapper_state(env_state)
-        return tree_to_float32(obs), state
+        return tree_to_float32(obs), LogWrapperState(env_state, jnp.float32(0.0), 0)
 
     def reset_from(
         self, key: jax.Array, state: LogWrapperState, ctx=None
     ) -> tuple[Observation, LogWrapperState]:
         obs, env_state = self._env.reset_from(key, state.env_state, ctx)
-        state = self._fresh_wrapper_state(env_state)
-        return tree_to_float32(obs), state
+        return tree_to_float32(obs), LogWrapperState(env_state, jnp.float32(0.0), 0)
 
     def step(
         self, key: jax.Array, state: LogWrapperState, action: jnp.ndarray, ctx=None
@@ -101,27 +90,21 @@ class LogWrapper:
         obs = tree_to_float32(obs)
         reward = tree_to_float32(reward)
 
-        done = jnp.logical_or(terminated, truncated)
-
-        new_episode_return = state.episode_returns + reward
-        new_episode_length = state.episode_lengths + 1
-
         next_state = LogWrapperState(
             env_state=env_state,
-            episode_returns=new_episode_return * (1.0 - done),
-            episode_lengths=new_episode_length * (1 - done),
-            returned_episode_returns=state.returned_episode_returns * (1.0 - done)
-            + new_episode_return * done,
-            returned_episode_lengths=state.returned_episode_lengths * (1 - done)
-            + new_episode_length * done,
-            timestep=state.timestep + 1,
+            episode_return=state.episode_return + reward,
+            episode_length=state.episode_length + 1,
         )
 
+        overlap = info.keys() & LOG_INFO_KEYS
+        if overlap:
+            raise ValueError(f"Env info keys {overlap} are reserved by LogWrapper")
+
+        # Return/length are only meaningful when done; the runner masks the rest
         info = info.copy()
-        info["returned_episode_returns"] = next_state.returned_episode_returns
-        info["returned_episode_lengths"] = next_state.returned_episode_lengths
-        info["returned_episode"] = done
-        info["timestep"] = state.timestep
+        info["episode_done"] = jnp.logical_or(terminated, truncated)
+        info["episode_return"] = next_state.episode_return
+        info["episode_length"] = next_state.episode_length
 
         return obs, next_state, reward, terminated, truncated, info
 
