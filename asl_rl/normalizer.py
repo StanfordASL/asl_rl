@@ -3,6 +3,8 @@ from typing import Any, NamedTuple
 import jax
 import jax.numpy as jnp
 
+from asl_rl.env import DEVICE_AXIS
+
 NORMALIZATION_EPS = 1e-8
 
 
@@ -20,27 +22,19 @@ def init_normalizer(obs_sample) -> NormalizerState:
     )
 
 
-def update_normalizer(
-    state: NormalizerState, obs, axis_name: str | None = None
-) -> NormalizerState:
-
-    def _psum(x):
-        # Helper to handle psums whether we are on 1 device or many
-        # Reduces to identity operation on a single device
-        if axis_name is None:
-            return x
-        return jax.lax.psum(x, axis_name)
-
+def update_normalizer(state: NormalizerState, obs) -> NormalizerState:
     local_count = jax.tree_util.tree_leaves(obs)[0].shape[0]
-    batch_count = _psum(local_count)
+    batch_count = jax.lax.psum(local_count, DEVICE_AXIS)
     tot_count = state.count + batch_count
 
     batch_mean = jax.tree_util.tree_map(
-        lambda x: _psum(jnp.sum(x, axis=0)) / batch_count, obs
+        lambda x: jax.lax.psum(jnp.sum(x, axis=0), DEVICE_AXIS) / batch_count, obs
     )
 
     batch_var = jax.tree_util.tree_map(
-        lambda x, m: _psum(jnp.sum(jnp.square(x - m), axis=0)) / batch_count,
+        lambda x, m: (
+            jax.lax.psum(jnp.sum(jnp.square(x - m), axis=0), DEVICE_AXIS) / batch_count
+        ),
         obs,
         batch_mean,
     )

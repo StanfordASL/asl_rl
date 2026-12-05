@@ -326,9 +326,7 @@ class OnPolicyRunner:
                 flat_obs = jax.tree_util.tree_map(
                     lambda x: x.reshape(-1, x.shape[-1]), rollout.obs
                 )
-                new_normalizer_state = update_normalizer(
-                    normalizer_state, flat_obs, axis_name=DEVICE_AXIS
-                )
+                new_normalizer_state = update_normalizer(normalizer_state, flat_obs)
             else:
                 new_normalizer_state = normalizer_state
 
