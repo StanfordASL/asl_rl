@@ -7,29 +7,6 @@ from asl_rl import ActorCritic, OnPolicyRunner, PPOConfig
 from asl_rl.wandb_utils import Logger
 
 
-def get_config(num_envs: int, num_gpus: int, seed: int) -> PPOConfig:
-    return PPOConfig(
-        num_envs=num_envs,
-        num_steps_per_env=24,
-        update_epochs=5,
-        num_minibatches=4,
-        learning_rate=1.0e-3,
-        schedule="adaptive",
-        desired_kl=0.01,
-        max_grad_norm=1.0,
-        gamma=0.99,
-        lam=0.95,
-        clip_param=0.2,
-        entropy_coef=0.005,
-        value_loss_coef=1.0,
-        use_clipped_value_loss=True,
-        obs_normalization=True,
-        save_interval=500,
-        seed=seed,
-        num_devices=num_gpus,
-    )
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--motion-file", type=str, required=True)
@@ -49,7 +26,27 @@ def main():
     )
     motion_name = Path(args.motion_file).stem
 
-    cfg = get_config(args.num_envs, args.num_gpus, args.seed)
+    ppo_cfg = PPOConfig(
+        num_envs=args.num_envs,
+        num_steps_per_env=24,
+        update_epochs=5,
+        num_minibatches=4,
+        learning_rate=1.0e-3,
+        schedule="adaptive",
+        desired_kl=0.01,
+        max_grad_norm=1.0,
+        gamma=0.99,
+        lam=0.95,
+        clip_param=0.2,
+        entropy_coef=0.005,
+        value_loss_coef=1.0,
+        use_clipped_value_loss=True,
+        obs_normalization=True,
+        save_interval=500,
+        seed=args.seed,
+        num_devices=args.num_gpus,
+    )
+
     network = ActorCritic(
         action_dim=env.action_dim,
         actor_hidden_dims=(512, 256, 128),
@@ -65,11 +62,11 @@ def main():
     logger = Logger(
         project=wandb_project,
         name=run_name,
-        config={"ppo": cfg, "network": network.to_dict(), "env": env.cfg},
+        config={"ppo": ppo_cfg, "network": network.to_dict(), "env": env.cfg},
     )
     repo_dir = Path(__file__).parent.parent.parent
     log_dir = args.log_dir or repo_dir / "logs" / run_name
-    runner = OnPolicyRunner(env, cfg, network, log_dir=log_dir, logger=logger)
+    runner = OnPolicyRunner(env, ppo_cfg, network, log_dir=log_dir, logger=logger)
     if args.checkpoint:
         runner.load(args.checkpoint)
     runner.learn(args.iterations)
