@@ -432,9 +432,11 @@ class OnPolicyRunner:
                 or iteration == last_iteration
                 or should_save
             ):
+                host_metrics = jax.device_get(metrics)
+                # Note: measure timing after the device_get to avoid timing the dispatch
                 elapsed = time.time() - interval_start
                 fps = (self.num_steps * self.num_envs * iters_since_log) / elapsed
-                self._log(iteration, jax.device_get(metrics), fps)
+                self._log(iteration, host_metrics, fps)
                 iters_since_log = 0
                 interval_start = time.time()
 
