@@ -78,6 +78,10 @@ class PPOConfig:
         assert self.num_devices >= 1
         assert self.log_interval >= 1
         assert self.lr_min <= self.lr_max
+        assert self.num_envs % self.num_devices == 0
+        num_envs_per_device = self.num_envs // self.num_devices
+        batch_size_per_device = self.num_steps_per_env * num_envs_per_device
+        assert batch_size_per_device % self.num_minibatches == 0
 
     @classmethod
     def from_dict(cls, cfg: dict[str, Any]) -> "PPOConfig":

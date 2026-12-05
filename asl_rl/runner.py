@@ -180,17 +180,10 @@ class OnPolicyRunner:
         self.num_devices = self.cfg.num_devices
 
         available_devices = jax.local_devices()
-        if self.num_devices < 1:
-            raise ValueError("num_devices must be at least 1")
         if self.num_devices > len(available_devices):
             raise ValueError(
                 f"Requested {self.num_devices} devices, but JAX only sees "
                 f"{len(available_devices)} local device(s)"
-            )
-        if self.num_envs % self.num_devices != 0:
-            raise ValueError(
-                f"num_envs ({self.num_envs}) must be divisible by num_devices "
-                f"({self.num_devices})"
             )
 
         self.devices = available_devices[: self.num_devices]
@@ -199,13 +192,6 @@ class OnPolicyRunner:
         self.mesh = Mesh(np.array(self.devices), (DEVICE_AXIS,))
         self.sharded = NamedSharding(self.mesh, P(DEVICE_AXIS))
         self.replicated = NamedSharding(self.mesh, P())
-        local_batch_size = self.num_steps * self.num_envs_per_device
-        if local_batch_size % self.cfg.num_minibatches != 0:
-            raise ValueError(
-                "num_steps_per_env * (num_envs / num_devices) must be "
-                f"divisible by num_minibatches; got {local_batch_size} and "
-                f"{self.cfg.num_minibatches}"
-            )
 
         # Handle replications
         replicate_attrs(env, self.replicated)
