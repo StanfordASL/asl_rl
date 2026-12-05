@@ -34,7 +34,6 @@ from asl_rl.ppo import (
 from asl_rl.utils import replicate_attrs
 
 
-
 class Transition(NamedTuple):
     terminated: jnp.ndarray  # (num_steps, num_envs)
     truncated: jnp.ndarray  # (num_steps, num_envs)
@@ -160,7 +159,7 @@ class OnPolicyRunner:
         env: Any,
         cfg: PPOConfig,
         log_dir: str | os.PathLike,
-        logger: Any = None,  # asl_rl.wandb_utils.Logger if wandb installed
+        logger: Any = None,  # anything with log(data, step) and save(path)
         network: Any | None = None,
     ):
         self.env = env
@@ -364,7 +363,7 @@ class OnPolicyRunner:
         )
         return update_step_jit
 
-    def learn(self, num_learning_iterations: int) -> dict[str, Any]:
+    def learn(self, num_learning_iterations: int) -> None:
         self.key, reset_key = jax.random.split(self.key)
         reset_keys = jax.device_put(
             jax.random.split(reset_key, self.num_envs), self.sharded
@@ -407,15 +406,6 @@ class OnPolicyRunner:
         first_iteration = self.current_learning_iteration + 1
         last_iteration = self.current_learning_iteration + num_learning_iterations
 
-        history = {
-            "iteration": [],
-            "mean_episode_return": [],
-            "mean_episode_length": [],
-            "policy_loss": [],
-            "value_loss": [],
-            "entropy": [],
-        }
-
         interval_start = time.time()
         iters_since_log = 0
         should_save = False
@@ -438,48 +428,16 @@ class OnPolicyRunner:
             iters_since_log += 1
 
             should_save = (
-                self.cfg.save_interval > 0
-                and iteration % self.cfg.save_interval == 0
+                self.cfg.save_interval > 0 and iteration % self.cfg.save_interval == 0
             )
             if (
                 iters_since_log >= self.cfg.log_interval
                 or iteration == last_iteration
                 or should_save
             ):
-                host_metrics = jax.device_get(metrics)
                 elapsed = time.time() - interval_start
                 fps = (self.num_steps * self.num_envs * iters_since_log) / elapsed
-
-                mean_return = float(host_metrics["mean_episode_return"])
-                mean_length = float(host_metrics["mean_episode_length"])
-                num_completed = int(host_metrics["num_completed_episodes"])
-
-                return_str = f"{mean_return:.2f}" if num_completed > 0 else "N/A"
-                length_str = f"{mean_length:.1f}" if num_completed > 0 else "N/A"
-
-                print(
-                    f"{iteration:<10} | {return_str:<10} | {length_str:<10} | {float(host_metrics['policy_loss']):<12.5f} | {float(host_metrics['value_loss']):<10.5f} | {float(host_metrics['entropy']):<8.4f} | {float(host_metrics['action_std']):<8.4f} | {fps:<6.0f}"
-                )
-
-                history["iteration"].append(iteration)
-                history["mean_episode_return"].append(
-                    mean_return if num_completed > 0 else None
-                )
-                history["mean_episode_length"].append(
-                    mean_length if num_completed > 0 else None
-                )
-                history["policy_loss"].append(float(host_metrics["policy_loss"]))
-                history["value_loss"].append(float(host_metrics["value_loss"]))
-                history["entropy"].append(float(host_metrics["entropy"]))
-
-                if self.logger is not None:  # Upload to wandb
-                    wandb_metrics = {k: float(v) for k, v in host_metrics.items()}
-                    if num_completed == 0:  # don't log N/A returns as garbage values
-                        wandb_metrics.pop("mean_episode_return")
-                        wandb_metrics.pop("mean_episode_length")
-                    wandb_metrics["fps"] = fps
-                    self.logger.log(wandb_metrics, step=iteration)
-
+                self._log(iteration, jax.device_get(metrics), fps)
                 iters_since_log = 0
                 interval_start = time.time()
 
@@ -506,7 +464,29 @@ class OnPolicyRunner:
                 last_iteration,
             )
 
-        return history
+    def _log(
+        self,
+        iteration: int,
+        host_metrics: dict[str, Any],
+        fps: float,
+    ):
+        metrics = {k: float(v) for k, v in host_metrics.items()}
+        metrics["fps"] = fps
+        has_episodes = metrics["num_completed_episodes"] > 0
+        if not has_episodes:  # returns/lengths are meaningless with no episodes
+            metrics.pop("mean_episode_return")
+            metrics.pop("mean_episode_length")
+        mean_return = metrics.get("mean_episode_return")
+        mean_length = metrics.get("mean_episode_length")
+
+        return_str = f"{mean_return:.2f}" if has_episodes else "N/A"
+        length_str = f"{mean_length:.1f}" if has_episodes else "N/A"
+        print(
+            f"{iteration:<10} | {return_str:<10} | {length_str:<10} | {metrics['policy_loss']:<12.5f} | {metrics['value_loss']:<10.5f} | {metrics['entropy']:<8.4f} | {metrics['action_std']:<8.4f} | {fps:<6.0f}"
+        )
+
+        if self.logger is not None:
+            self.logger.log(metrics, step=iteration)
 
     def save(
         self,

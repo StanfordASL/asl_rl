@@ -15,7 +15,7 @@ dependencies = ["flax", "jax", "numpy", "optax"]
 cuda13 = ["jax[cuda13]"]
 wandb = ["wandb"]
 onnx = ["onnx"]
-examples = ["frax", "matplotlib", "mujoco", "mujoco-mjx[warp]>=3.11"]
+examples = ["frax", "mujoco", "mujoco-mjx[warp]>=3.11"]
 dev = ["ruff"]
 all = ["asl_rl[examples,dev,cuda13,wandb,onnx]"]
 
