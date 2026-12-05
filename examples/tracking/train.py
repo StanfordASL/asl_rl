@@ -18,12 +18,12 @@ def main():
     parser.add_argument("--log-dir", type=str, help="Default: logs/<motion>-tracking")
     args = parser.parse_args()
 
-    env = TrackingEnv(
-        TrackingConfig(
-            motion_file=args.motion_file,
-            num_envs=args.num_envs // args.num_gpus,
-        )
+    env_cfg = TrackingConfig(
+        motion_file=args.motion_file,
+        num_envs=args.num_envs // args.num_gpus,
     )
+    env = TrackingEnv(env_cfg)
+
     motion_name = Path(args.motion_file).stem
 
     ppo_cfg = PPOConfig(
