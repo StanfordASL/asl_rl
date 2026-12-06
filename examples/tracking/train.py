@@ -18,12 +18,6 @@ def main():
     parser.add_argument("--log-dir", type=str, help="Default: logs/<motion>-tracking")
     args = parser.parse_args()
 
-    env_cfg = TrackingConfig(
-        motion_file=args.motion_file,
-        num_envs=args.num_envs // args.num_gpus,
-    )
-    env = TrackingEnv(env_cfg)
-
     motion_name = Path(args.motion_file).stem
 
     ppo_cfg = PPOConfig(
@@ -46,6 +40,12 @@ def main():
         seed=args.seed,
         num_devices=args.num_gpus,
     )
+
+    env_cfg = TrackingConfig(
+        motion_file=args.motion_file,
+        num_envs_per_device=ppo_cfg.num_envs // ppo_cfg.num_devices,
+    )
+    env = TrackingEnv(env_cfg)
 
     network = ActorCritic(
         action_dim=env.action_dim,

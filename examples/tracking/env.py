@@ -83,11 +83,11 @@ class TrackingConfig:
     obs_clip: float = 100.0
     reward_clip: float = 100.0
 
-    # MuJoCo Warp buffers
+    # MuJoCo Warp buffer sizes (per-env)
     nconmax: int = 64
     njmax: int = 256
 
-    num_envs: int = 1
+    num_envs_per_device: int = 4096
 
 
 def anchored_body_poses(
@@ -242,7 +242,10 @@ class TrackingEnv(Environment):
         # Data buffers are allocated once and only their state fields are
         # overwritten on reset (allocating inside the traced reset leaks memory)
         self._data_template = mjx.make_data(
-            m, impl="warp", naconmax=cfg.nconmax * cfg.num_envs, njmax=cfg.njmax
+            m,
+            impl="warp",
+            naconmax=cfg.nconmax * cfg.num_envs_per_device,
+            njmax=cfg.njmax,
         )
         self._n_substeps = round(cfg.ctrl_dt / cfg.sim_dt)
         self._nu = m.nu
