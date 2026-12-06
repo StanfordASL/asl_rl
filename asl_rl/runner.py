@@ -1,6 +1,7 @@
 import os
 import pickle
 import time
+from collections.abc import Callable
 from typing import Any, NamedTuple
 
 import flax.linen as nn
@@ -50,7 +51,7 @@ class Transition(NamedTuple):
 
 
 def _collect_rollout(
-    apply_fn: Any,  # network.apply
+    apply_fn: Callable,  # ({"params": p}, actor_obs, critic_obs) -> (mean, std, value)
     step_fn: Any,  # vec_env.step
     params: Any,
     normalizer: Any,
@@ -260,7 +261,7 @@ class OnPolicyRunner:
 
             # Collect rollout trajectory
             (next_env_state, next_obs), rollout = _collect_rollout(
-                self.network.apply,
+                train_state.apply_fn,
                 self.vec_env.step,
                 train_state.params,
                 normalizer,
@@ -277,7 +278,7 @@ class OnPolicyRunner:
             norm_last_obs = (
                 normalizer.normalize(next_obs) if self.obs_normalization else next_obs
             )
-            _, _, last_val = self.network.apply(
+            _, _, last_val = train_state.apply_fn(
                 {"params": train_state.params},
                 norm_last_obs.actor,
                 norm_last_obs.critic,
@@ -307,7 +308,7 @@ class OnPolicyRunner:
                 target=targets,
             )
             train_state, update_metrics = ppo_update(
-                train_state, self.network.apply, batch, update_key, self.cfg
+                train_state, batch, update_key, self.cfg
             )
             all_metrics = _compute_metrics(
                 rollout,

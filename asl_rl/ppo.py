@@ -195,7 +195,6 @@ def _adapt_lr(lr: jnp.ndarray, kl: jnp.ndarray, cfg: PPOConfig) -> jnp.ndarray:
 
 def ppo_update(
     train_state: TrainState,
-    apply_fn: Callable,  # network.apply
     batch: Batch,
     key: jax.Array,
     cfg: PPOConfig,
@@ -224,7 +223,9 @@ def ppo_update(
 
         def _update_minibatch(train_state, minibatch):
             grad_fn = jax.value_and_grad(ppo_loss_fn, has_aux=True)
-            (_, metrics), grads = grad_fn(train_state.params, apply_fn, minibatch, cfg)
+            (_, metrics), grads = grad_fn(
+                train_state.params, train_state.apply_fn, minibatch, cfg
+            )
 
             # Average gradients across devices
             grads = jax.tree_util.tree_map(
