@@ -41,11 +41,10 @@ def main():
         num_devices=args.num_gpus,
     )
 
-    env_cfg = TrackingConfig(
-        motion_file=args.motion_file,
-        num_envs_per_device=ppo_cfg.num_envs // ppo_cfg.num_devices,
+    env_cfg = TrackingConfig(motion_file=args.motion_file)
+    env = TrackingEnv(
+        env_cfg, num_envs_per_device=ppo_cfg.num_envs // ppo_cfg.num_devices
     )
-    env = TrackingEnv(env_cfg)
 
     network = ActorCritic(
         action_dim=env.action_dim,

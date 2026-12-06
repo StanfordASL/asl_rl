@@ -83,12 +83,6 @@ class TrackingConfig:
     obs_clip: float = 100.0
     reward_clip: float = 100.0
 
-    # MuJoCo Warp buffer sizes (per-env)
-    nconmax: int = 64
-    njmax: int = 256
-
-    num_envs_per_device: int = 4096
-
 
 def anchored_body_poses(
     motion: MotionLoader,
@@ -233,7 +227,14 @@ class TrackingState:
 class TrackingEnv(Environment):
     """Whole-body motion tracking for the Unitree G1"""
 
-    def __init__(self, cfg: TrackingConfig):
+    def __init__(
+        self,
+        cfg: TrackingConfig,
+        # MJWarp contact buffer sizing args below
+        num_envs_per_device: int,
+        nconmax: int = 64,
+        njmax: int = 256,
+    ):
         self.cfg = cfg
         m = mujoco.MjModel.from_xml_path(str(g1.SCENE_XML))
         m.opt.timestep = cfg.sim_dt
@@ -244,8 +245,8 @@ class TrackingEnv(Environment):
         self._data_template = mjx.make_data(
             m,
             impl="warp",
-            naconmax=cfg.nconmax * cfg.num_envs_per_device,
-            njmax=cfg.njmax,
+            naconmax=nconmax * num_envs_per_device,
+            njmax=njmax,
         )
         self._n_substeps = round(cfg.ctrl_dt / cfg.sim_dt)
         self._nu = m.nu
