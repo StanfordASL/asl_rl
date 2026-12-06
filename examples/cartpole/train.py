@@ -14,14 +14,14 @@ def make_env(backend, swing_up):
         from frax_env import FraxCartpoleEnv
 
         return FraxCartpoleEnv(swing_up)
-    from mjx_env import MjxCartpoleEnv
+    from mjwarp_env import MJWarpCartpoleEnv
 
-    return MjxCartpoleEnv(swing_up)
+    return MJWarpCartpoleEnv(swing_up)
 
 
 def main():
     parser = argparse.ArgumentParser(description="Train PPO on Cartpole.")
-    parser.add_argument("--backend", choices=["jax", "frax", "mjx"], default="jax")
+    parser.add_argument("--backend", choices=["jax", "frax", "mjwarp"], default="jax")
     parser.add_argument("--swing-up", action="store_true", help="Start hanging down")
     args = parser.parse_args()
 

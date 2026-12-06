@@ -23,7 +23,7 @@ def main():
     parser = argparse.ArgumentParser(description="Visualize a trained Cartpole policy.")
     parser.add_argument(
         "--backend",
-        choices=["jax", "frax", "mjx"],
+        choices=["jax", "frax", "mjwarp"],
         default="jax",
         help="Which backend's checkpoint to load",
     )

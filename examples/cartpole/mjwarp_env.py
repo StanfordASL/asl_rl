@@ -11,12 +11,12 @@ from asl_rl.env import Environment, Observation
 
 
 @struct.dataclass
-class MjxCartpoleState:
+class MJWarpCartpoleState:
     data: mjx.Data
     time: int
 
 
-class MjxCartpoleEnv(Environment):
+class MJWarpCartpoleEnv(Environment):
     def __init__(self, swing_up: bool = False):
         xml_path = str(Path(__file__).parent / "cartpole.xml")
         self.mj_model = mujoco.MjModel.from_xml_path(xml_path)
@@ -36,7 +36,9 @@ class MjxCartpoleEnv(Environment):
     # can randomize the initial episode phase to avoid lockstep. For most examples,
     # you can just define a single reset()
 
-    def reset(self, key: jax.Array, ctx=None) -> tuple[Observation, MjxCartpoleState]:
+    def reset(
+        self, key: jax.Array, ctx=None
+    ) -> tuple[Observation, MJWarpCartpoleState]:
         key, phase_key = jax.random.split(key)
         if self.randomize_episode_phase:
             # Stagger initial episode phase
@@ -48,15 +50,15 @@ class MjxCartpoleEnv(Environment):
         return self._reset(key, init_step)
 
     def reset_from(
-        self, key: jax.Array, state: MjxCartpoleState, ctx=None
-    ) -> tuple[Observation, MjxCartpoleState]:
+        self, key: jax.Array, state: MJWarpCartpoleState, ctx=None
+    ) -> tuple[Observation, MJWarpCartpoleState]:
         # At an episode boundary: start a full-length episode from step 0
         del state
         return self._reset(key, jnp.array(0, dtype=jnp.int32))
 
     def _reset(
         self, key: jax.Array, init_step: jax.Array
-    ) -> tuple[Observation, MjxCartpoleState]:
+    ) -> tuple[Observation, MJWarpCartpoleState]:
         key_q, key_v = jax.random.split(key)
         q = jax.random.uniform(
             key_q,
@@ -73,12 +75,14 @@ class MjxCartpoleEnv(Environment):
         )
 
         data = self.data_template.replace(qpos=q, qvel=v)
-        state = MjxCartpoleState(data=mjx.forward(self.mjx_model, data), time=init_step)
+        state = MJWarpCartpoleState(
+            data=mjx.forward(self.mjx_model, data), time=init_step
+        )
         return self._get_obs(state), state
 
     def step(
-        self, key: jax.Array, state: MjxCartpoleState, action: jnp.ndarray, ctx=None
-    ) -> tuple[Observation, MjxCartpoleState, float, bool, bool, dict[str, Any]]:
+        self, key: jax.Array, state: MJWarpCartpoleState, action: jnp.ndarray, ctx=None
+    ) -> tuple[Observation, MJWarpCartpoleState, float, bool, bool, dict[str, Any]]:
         action = jnp.clip(action, -1.0, 1.0).astype(jnp.float32)
         data = state.data.replace(ctrl=action)
 
@@ -90,7 +94,7 @@ class MjxCartpoleEnv(Environment):
             length=self.decimation,
         )[0]
 
-        next_state = MjxCartpoleState(data=new_data, time=state.time + 1)
+        next_state = MJWarpCartpoleState(data=new_data, time=state.time + 1)
         obs = self._get_obs(next_state)
         reward = self._get_reward(next_state.data.qpos, next_state.data.qvel, action[0])
         terminated = jnp.abs(next_state.data.qpos[0]) >= 1.8  # Hit end of rail
@@ -99,7 +103,7 @@ class MjxCartpoleEnv(Environment):
 
         return obs, next_state, reward, terminated, truncated, info
 
-    def _get_obs(self, state: MjxCartpoleState) -> Observation:
+    def _get_obs(self, state: MJWarpCartpoleState) -> Observation:
         obs = jnp.array(
             [
                 state.data.qpos[0],

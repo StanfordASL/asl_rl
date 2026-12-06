@@ -45,19 +45,19 @@ Currently, we support three different physics backends, each selectable via the 
 
 - `jax` (default): Analytical dynamics model of cartpole in JAX
 - `frax`: Fast robot kinematics and dynamics in JAX: see [StanfordASL/frax](https://github.com/StanfordASL/frax)
-- `mjx`: MuJoCo MJX-Warp. Note: we focus on the Warp implementation exclusively, as this gives much better performance and simulation quality than the original JAX implementation
+- `mjwarp`: MuJoCo MJX-Warp. Note: we focus on the Warp implementation exclusively, as this gives much better performance and simulation quality than the original JAX implementation
 
 To train,
 ```
 python examples/cartpole/train.py
 ```
-(Or, add the backend flag, e.g. `python examples/cartpole/train.py --backend mjx`)
+(Or, add the backend flag, e.g. `python examples/cartpole/train.py --backend mjwarp`)
 
 On an RTX 4090, I'm getting the following steps/second (cartpole, 16384 envs), depending on the physics backend:
 
 - `jax`: 31 million steps/second
 - `frax`: 14 million steps/second
-- `mjx`: 6 million steps/second
+- `mjwarp`: 6 million steps/second
 
 If you don't have a GPU, each of these will run on CPU, but much slower.
 
@@ -65,7 +65,7 @@ To play the trained policy in an interactive MuJoCo viewer:
 ```
 python examples/cartpole/play.py
 ```
-(Or, add the backend flag, e.g. `python examples/cartpole/play.py --backend mjx`. You'll need to have already trained a policy with that backend.)
+(Or, add the backend flag, e.g. `python examples/cartpole/play.py --backend mjwarp`. You'll need to have already trained a policy with that backend.)
 
 ### Humanoid Whole-Body Tracking
 
