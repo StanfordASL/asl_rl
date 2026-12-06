@@ -12,14 +12,17 @@ from asl_rl.env import DEVICE_AXIS, Observation
 
 
 class Batch(NamedTuple):
-    """Rollout data used by the PPO update. Leading dims (num_steps, num_envs)."""
+    """Rollout data used by the PPO update. Leading dims (num_steps, num_envs).
+
+    log_prob, mean, std and value come from the rollout (pre-update) policy.
+    """
 
     obs: Observation  # (normalized) actor / critic observations
     action: jnp.ndarray
-    log_prob: jnp.ndarray  # log prob of action under the rollout policy
-    mean: jnp.ndarray  # rollout policy mean, for the KL
-    std: jnp.ndarray  # rollout policy std, for the KL
-    value: jnp.ndarray  # rollout value estimate, for value clipping
+    log_prob: jnp.ndarray
+    mean: jnp.ndarray
+    std: jnp.ndarray
+    value: jnp.ndarray
     advantage: jnp.ndarray  # raw GAE advantages (normalized inside ppo_update)
     target: jnp.ndarray  # value target (returns)
 
@@ -101,12 +104,14 @@ def ppo_loss_fn(
     batch: Batch,
     cfg: PPOConfig,
 ) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
-    mean, std, values = apply_fn({"params": params}, batch.obs.actor, batch.obs.critic)
-    log_probs = gaussian_log_prob(mean, std, batch.action)
-    entropy = gaussian_entropy(std).mean()
+    new_mean, new_std, new_value = apply_fn(
+        {"params": params}, batch.obs.actor, batch.obs.critic
+    )
+    new_log_prob = gaussian_log_prob(new_mean, new_std, batch.action)
+    entropy = gaussian_entropy(new_std).mean()
 
     # Policy surrogate loss
-    ratio = jnp.exp(log_probs - batch.log_prob)
+    ratio = jnp.exp(new_log_prob - batch.log_prob)
     surr1 = ratio * batch.advantage
     surr2 = (
         jnp.clip(ratio, 1.0 - cfg.clip_param, 1.0 + cfg.clip_param) * batch.advantage
@@ -116,16 +121,16 @@ def ppo_loss_fn(
     # Value function loss
     if cfg.use_clipped_value_loss:
         value_pred_clipped = batch.value + jnp.clip(
-            values - batch.value, -cfg.clip_param, cfg.clip_param
+            new_value - batch.value, -cfg.clip_param, cfg.clip_param
         )
-        value_losses = jnp.square(values - batch.target)
+        value_losses = jnp.square(new_value - batch.target)
         value_losses_clipped = jnp.square(value_pred_clipped - batch.target)
         value_loss = jnp.maximum(value_losses, value_losses_clipped).mean()
     else:
-        value_loss = jnp.square(values - batch.target).mean()
+        value_loss = jnp.square(new_value - batch.target).mean()
 
     # KL from the rollout policy, for the adaptive learning rate and logging
-    kl = jnp.mean(gaussian_kl(batch.mean, batch.std, mean, std))
+    kl = jnp.mean(gaussian_kl(batch.mean, batch.std, new_mean, new_std))
 
     # Total PPO loss
     total_loss = (
