@@ -244,27 +244,18 @@ class OnPolicyRunner:
                 interval_start = time.time()
 
             if should_save:
-                self.save(
-                    os.path.join(self.log_dir, f"model_{iteration}.pkl"),
-                    runner_state.train_state,
-                    runner_state.normalizer,
-                    iteration,
-                )
+                self._save(runner_state, iteration)
                 interval_start = time.time()
 
+        # Final save, unless the last iteration already landed on a save interval
+        if not self._is_save_iteration(last_iteration):
+            self._save(runner_state, last_iteration)
+
+        # Commit the training state so that later learn() calls resume from it
         self.train_state = runner_state.train_state
         self.normalizer = runner_state.normalizer
         self.current_learning_iteration = last_iteration
         self.key = runner_state.key
-
-        # Final save, unless the last iteration already landed on a save interval
-        if not self._is_save_iteration(last_iteration):
-            self.save(
-                os.path.join(self.log_dir, f"model_{last_iteration}.pkl"),
-                self.train_state,
-                self.normalizer,
-                last_iteration,
-            )
 
     def _is_save_iteration(self, iteration: int) -> bool:
         interval = self.cfg.save_interval
@@ -294,26 +285,21 @@ class OnPolicyRunner:
         if self.logger is not None:
             self.logger.log(metrics, step=iteration)
 
-    def save(
-        self,
-        path: str,
-        train_state: TrainState,
-        normalizer: Any,
-        iteration: int,
-    ):
-        opt_state = jax.tree.map(np.asarray, train_state.opt_state)
+    def _save(self, runner_state: RunnerState, iteration: int):
+        path = os.path.join(self.log_dir, f"model_{iteration}.pkl")
+        opt_state = jax.tree.map(np.asarray, runner_state.train_state.opt_state)
         save_dict = {
-            "params": jax.tree.map(np.asarray, train_state.params),
+            "params": jax.tree.map(np.asarray, runner_state.train_state.params),
             "opt_state": serialization.to_state_dict(opt_state),
             "normalizer": serialization.to_state_dict(
-                jax.tree.map(np.asarray, normalizer)
+                jax.tree.map(np.asarray, runner_state.normalizer)
             ),
             "iter": iteration,
             "obs_shapes": self.obs_shapes,
             "cfg": self.cfg.to_dict(),
             "network": self.network_spec,
         }
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        os.makedirs(self.log_dir, exist_ok=True)
         with open(path, "wb") as f:
             pickle.dump(save_dict, f)
         print(f"Saved checkpoint to {path}")
