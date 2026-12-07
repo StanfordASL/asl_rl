@@ -2,6 +2,7 @@ import numpy as np
 import onnx
 from onnx import TensorProto, helper, numpy_helper
 
+from asl_rl.env import Observation
 from asl_rl.model import ActorCritic
 from asl_rl.normalizer import NORMALIZATION_EPS, Normalizer
 
@@ -85,10 +86,13 @@ def export_to_onnx(
 def _normalization_nodes(
     normalizer: Normalizer, input_name: str
 ) -> tuple[list[onnx.NodeProto], list[onnx.TensorProto], str]:
-    mean = np.asarray(normalizer.mean, np.float32)
-    inv_std = (
-        1.0 / np.sqrt(np.asarray(normalizer.var, np.float64) + NORMALIZATION_EPS)
-    ).astype(np.float32)
+    mean, var = normalizer.mean, normalizer.var
+    if isinstance(mean, Observation):
+        mean, var = mean.actor, var.actor
+    mean = np.asarray(mean, np.float32)
+    inv_std = (1.0 / np.sqrt(np.asarray(var, np.float64) + NORMALIZATION_EPS)).astype(
+        np.float32
+    )
     assert mean.ndim == 1 and mean.shape == inv_std.shape
     output_name = "obs_normalized"
     initializers = [
