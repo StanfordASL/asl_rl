@@ -259,12 +259,7 @@ class OnPolicyRunner:
         interval = self.cfg.save_interval
         return interval > 0 and iteration % interval == 0
 
-    def _log(
-        self,
-        iteration: int,
-        host_metrics: dict[str, Any],
-        fps: float,
-    ):
+    def _log(self, iteration: int, host_metrics: dict[str, Any], fps: float):
         metrics = {k: float(v) for k, v in host_metrics.items()}
         metrics["fps"] = fps
         has_episodes = metrics["num_completed_episodes"] > 0
@@ -370,9 +365,7 @@ def _collect_rollout(
 
 
 def _compute_metrics(
-    rollout: ppo.Transition,
-    update_metrics: dict[str, jax.Array],  # scalars, local to this device
-    num_devices: int,
+    rollout: ppo.Transition, update_metrics: dict[str, jax.Array], num_devices: int
 ) -> dict[str, jax.Array]:
     """Training metrics for one iteration, reduced across devices."""
     # Extract completed episode statistics
