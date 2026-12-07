@@ -9,21 +9,46 @@ from flax.training.train_state import TrainState
 
 from asl_rl.config import PPOConfig
 from asl_rl.env import DEVICE_AXIS, Observation
+from asl_rl.normalizer import Normalizer
+
+
+class PolicyOutput(NamedTuple):
+    """Actor-critic output for a batch of observations. Leading dim (num_envs,)"""
+
+    # Sampled action + its log prob
+    action: jax.Array  # (num_envs, action_dim)
+    log_prob: jax.Array  # (num_envs,)
+    # Actor output (policy distribution)
+    mean: jax.Array  # (num_envs, action_dim)
+    std: jax.Array  # (num_envs, action_dim)
+    # Critic output
+    value: jax.Array  # (num_envs,)
+
+
+class Transition(NamedTuple):
+    """PPO experience for one env step. Leading dim (num_envs,)
+
+    The rollout scan stacks these into leading dims (num_steps, num_envs).
+    """
+
+    # Policy input and output
+    obs: Observation  # raw (unnormalized) obs the action was chosen from
+    policy_output: PolicyOutput
+    # Env step result
+    reward: jax.Array  # (num_envs,)
+    terminated: jax.Array  # (num_envs,)
+    truncated: jax.Array  # (num_envs,)
+    info: dict[str, jax.Array]  # for logging only (not used by PPO)
 
 
 class Batch(NamedTuple):
-    """Rollout data used by the PPO update. Leading dims (num_steps, num_envs).
+    """Rollout data used by the PPO update. Leading dims (num_steps, num_envs)"""
 
-    log_prob, mean, std and value come from the rollout (pre-update) policy.
-    """
-
-    obs: Observation  # (normalized) actor / critic observations
-    action: jax.Array
-    log_prob: jax.Array
-    mean: jax.Array
-    std: jax.Array
-    value: jax.Array
-    advantage: jax.Array  # raw GAE advantages (normalized inside ppo_update)
+    # From the rollout
+    norm_obs: Observation  # obs after normalizer.normalize (identity if disabled)
+    policy_output: PolicyOutput  # pre-update policy
+    # From GAE
+    advantage: jax.Array  # raw (normalized inside _sgd_update)
     target: jax.Array  # value target (returns)
 
 
@@ -96,20 +121,39 @@ def gaussian_kl(
     return jnp.sum(kl, axis=-1)
 
 
-def ppo_loss_fn(
+def act(
+    train_state: TrainState,
+    normalizer: Normalizer,
+    obs: Observation,
+    key: jax.Array,
+) -> PolicyOutput:
+    """Sample actions from the current policy for a batch of raw observations"""
+    norm_obs = normalizer.normalize(obs)
+    mean, std, value = train_state.apply_fn(
+        {"params": train_state.params}, norm_obs.actor, norm_obs.critic
+    )
+    action = gaussian_sample(key, mean, std)
+    log_prob = gaussian_log_prob(mean, std, action)
+    return PolicyOutput(
+        action=action, log_prob=log_prob, mean=mean, std=std, value=value
+    )
+
+
+def loss_fn(
     params: Any,
     apply_fn: Callable,
     batch: Batch,
     cfg: PPOConfig,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
     new_mean, new_std, new_value = apply_fn(
-        {"params": params}, batch.obs.actor, batch.obs.critic
+        {"params": params}, batch.norm_obs.actor, batch.norm_obs.critic
     )
-    new_log_prob = gaussian_log_prob(new_mean, new_std, batch.action)
+    old_output = batch.policy_output  # from the rollout (pre-update) policy
+    new_log_prob = gaussian_log_prob(new_mean, new_std, old_output.action)
     entropy = gaussian_entropy(new_std).mean()
 
     # Policy surrogate loss
-    ratio = jnp.exp(new_log_prob - batch.log_prob)
+    ratio = jnp.exp(new_log_prob - old_output.log_prob)
     surr1 = ratio * batch.advantage
     surr2 = (
         jnp.clip(ratio, 1.0 - cfg.clip_param, 1.0 + cfg.clip_param) * batch.advantage
@@ -118,8 +162,8 @@ def ppo_loss_fn(
 
     # Value function loss
     if cfg.use_clipped_value_loss:
-        value_pred_clipped = batch.value + jnp.clip(
-            new_value - batch.value, -cfg.clip_param, cfg.clip_param
+        value_pred_clipped = old_output.value + jnp.clip(
+            new_value - old_output.value, -cfg.clip_param, cfg.clip_param
         )
         value_losses = jnp.square(new_value - batch.target)
         value_losses_clipped = jnp.square(value_pred_clipped - batch.target)
@@ -128,7 +172,7 @@ def ppo_loss_fn(
         value_loss = jnp.square(new_value - batch.target).mean()
 
     # KL from the rollout policy, for the adaptive learning rate and logging
-    kl = jnp.mean(gaussian_kl(batch.mean, batch.std, new_mean, new_std))
+    kl = jnp.mean(gaussian_kl(old_output.mean, old_output.std, new_mean, new_std))
 
     # Total PPO loss
     total_loss = (
@@ -191,7 +235,7 @@ def _adapt_lr(lr: jax.Array, kl: jax.Array, cfg: PPOConfig) -> jax.Array:
     return lr
 
 
-def ppo_update(
+def _sgd_update(
     train_state: TrainState,
     batch: Batch,
     key: jax.Array,
@@ -205,7 +249,7 @@ def ppo_update(
     batch = batch._replace(advantage=normalize_advantages(batch.advantage))
 
     # Flatten (num_steps, num_envs, *) into a single batch axis
-    batch_size = batch.action.shape[0] * batch.action.shape[1]
+    batch_size = batch.advantage.shape[0] * batch.advantage.shape[1]
     flat_batch = jax.tree.map(lambda x: x.reshape(batch_size, *x.shape[2:]), batch)
 
     def _update_epoch(train_state, perm_key):
@@ -218,7 +262,7 @@ def ppo_update(
         )
 
         def _update_minibatch(train_state, minibatch):
-            grad_fn = jax.value_and_grad(ppo_loss_fn, has_aux=True)
+            grad_fn = jax.value_and_grad(loss_fn, has_aux=True)
             (_, metrics), grads = grad_fn(
                 train_state.params, train_state.apply_fn, minibatch, cfg
             )
@@ -240,3 +284,50 @@ def ppo_update(
 
     perm_keys = jax.random.split(key, cfg.update_epochs)
     return jax.lax.scan(_update_epoch, train_state, perm_keys)
+
+
+def update(
+    train_state: TrainState,
+    normalizer: Normalizer,
+    rollout: Transition,
+    next_obs: Observation,
+    key: jax.Array,
+    cfg: PPOConfig,
+) -> tuple[TrainState, Normalizer, dict[str, jax.Array]]:
+    """One PPO update from a rollout: GAE advantages, then epochs of minibatch SGD
+
+    `next_obs` is the observation after the last rollout step, used to bootstrap
+    the value of unfinished episodes. Returns the updated train state and
+    normalizer, and scalar metrics for this iteration (local to this device).
+
+    Must run inside a shard_map over DEVICE_AXIS: advantage normalization,
+    gradient averaging and the normalizer update all reduce across devices.
+    """
+    norm_next_obs = normalizer.normalize(next_obs)
+    _, _, last_val = train_state.apply_fn(
+        {"params": train_state.params}, norm_next_obs.actor, norm_next_obs.critic
+    )
+    advantages, targets = calculate_gae(
+        rewards=rollout.reward,
+        values=rollout.policy_output.value,
+        terminated=rollout.terminated,
+        truncated=rollout.truncated,
+        last_val=last_val,
+        gamma=cfg.gamma,
+        lam=cfg.lam,
+    )
+    batch = Batch(
+        norm_obs=normalizer.normalize(rollout.obs),
+        policy_output=rollout.policy_output,
+        advantage=advantages,
+        target=targets,
+    )
+    new_train_state, minibatch_metrics = _sgd_update(train_state, batch, key, cfg)
+
+    metrics = {k: jnp.mean(v) for k, v in minibatch_metrics.items()}
+    metrics["learning_rate"] = get_lr(new_train_state, cfg)
+
+    # Update the normalizer only after the batch is built: the SGD batch must be
+    # normalized with the same stats the rollout policy saw (in act)
+    new_normalizer = normalizer.update(rollout.obs)
+    return new_train_state, new_normalizer, metrics

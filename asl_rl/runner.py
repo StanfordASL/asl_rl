@@ -1,7 +1,6 @@
 import os
 import pickle
 import time
-from collections.abc import Callable
 from typing import Any, NamedTuple
 
 import flax.linen as nn
@@ -13,6 +12,7 @@ from flax.training.train_state import TrainState
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
+from asl_rl import ppo
 from asl_rl.config import PPOConfig
 from asl_rl.env import (
     DEVICE_AXIS,
@@ -25,29 +25,7 @@ from asl_rl.env import (
 )
 from asl_rl.model import ActorCritic
 from asl_rl.normalizer import Normalizer
-from asl_rl.ppo import (
-    Batch,
-    calculate_gae,
-    gaussian_log_prob,
-    gaussian_sample,
-    get_lr,
-    make_optimizer,
-    ppo_update,
-)
 from asl_rl.utils import replicate_attrs
-
-
-class Transition(NamedTuple):
-    terminated: jax.Array  # (num_steps, num_envs)
-    truncated: jax.Array  # (num_steps, num_envs)
-    action: jax.Array  # (num_steps, num_envs, action_dim)
-    value: jax.Array  # (num_steps, num_envs)
-    reward: jax.Array  # (num_steps, num_envs)
-    log_prob: jax.Array  # (num_steps, num_envs)
-    mean: jax.Array  # (num_steps, num_envs, action_dim)
-    std: jax.Array  # (num_steps, num_envs, action_dim)
-    obs: Observation  # (num_steps, num_envs, obs_dim) for actor and critic
-    info: dict[str, jax.Array]
 
 
 class RunnerState(NamedTuple):
@@ -68,59 +46,49 @@ RUNNER_STATE_PARTITION_SPECS = RunnerState(
 
 
 def _collect_rollout(
-    apply_fn: Callable,  # ({"params": p}, actor_obs, critic_obs) -> (mean, std, value)
     step_fn: Any,  # vec_env.step
-    params: Any,
+    train_state: TrainState,
     normalizer: Normalizer,
     env_state: Any,
-    last_obs: Any,
+    obs: Observation,
     key: jax.Array,
     num_steps: int,
     num_envs: int,
     ctx: Any,
-) -> tuple[tuple[Any, Any], Transition]:
+) -> tuple[tuple[Any, Any], ppo.Transition]:
     """Roll out `num_steps` transitions across the vectorized envs via scan."""
 
     def _env_step(carry, step_key):
-        env_state, last_obs = carry
+        env_state, obs = carry
 
-        norm_obs = normalizer.normalize(last_obs)
-
-        # Query policy distribution and sample actions
+        # Sample actions from the current policy
         action_key, env_key = jax.random.split(step_key)
-        mean, std, value = apply_fn({"params": params}, norm_obs.actor, norm_obs.critic)
-        action = gaussian_sample(action_key, mean, std)
-        log_prob = gaussian_log_prob(mean, std, action)
+        policy_output = ppo.act(train_state, normalizer, obs, action_key)
 
         # Environment step
         keys_step = jax.random.split(env_key, num_envs)
         next_obs, next_env_state, reward, terminated, truncated, info = step_fn(
-            keys_step, env_state, action, ctx
+            keys_step, env_state, policy_output.action, ctx
         )
 
-        transition = Transition(
+        transition = ppo.Transition(
+            policy_output=policy_output,
+            reward=reward,
             terminated=terminated,
             truncated=truncated,
-            action=action,
-            value=value,
-            reward=reward,
-            log_prob=log_prob,
-            mean=mean,
-            std=std,
-            obs=last_obs,
+            obs=obs,
             info=info,
         )
         return (next_env_state, next_obs), transition
 
     step_keys = jax.random.split(key, num_steps)
-    carry = (env_state, last_obs)
+    carry = (env_state, obs)
     return jax.lax.scan(_env_step, carry, step_keys)
 
 
 def _compute_metrics(
-    rollout: Transition,
-    update_metrics: dict[str, jax.Array],
-    learning_rate: jax.Array,
+    rollout: ppo.Transition,
+    update_metrics: dict[str, jax.Array],  # scalars, local to this device
     num_devices: int,
 ) -> dict[str, jax.Array]:
     """Training metrics for one iteration, reduced across devices."""
@@ -138,9 +106,9 @@ def _compute_metrics(
         "episode_return_sum": jnp.sum(completed_returns * completed_mask),
         "episode_length_sum": jnp.sum(completed_lengths * completed_mask),
         # averaged over devices
-        **{k: jnp.mean(v) * scale for k, v in update_metrics.items()},
+        **{k: v * scale for k, v in update_metrics.items()},
         "rewards_mean": jnp.mean(rollout.reward) * scale,
-        "action_std": jnp.mean(rollout.std) * scale,
+        "action_std": jnp.mean(rollout.policy_output.std) * scale,
     }
     # Handle custom metrics defined in the env for that task
     custom_metrics = {
@@ -156,7 +124,6 @@ def _compute_metrics(
     # Add other metrics that are not reduced over devices
     episodes = jnp.maximum(metrics["num_completed_episodes"], 1.0)
     other_metrics = {
-        "learning_rate": learning_rate,
         "mean_episode_return": metrics["episode_return_sum"] / episodes,
         "mean_episode_length": metrics["episode_length_sum"] / episodes,
     }
@@ -245,7 +212,7 @@ class OnPolicyRunner:
             assert network.action_dim == env.action_dim
         self.network_spec = network.to_dict() if type(network) is ActorCritic else None
 
-        self.optimizer = make_optimizer(self.cfg)
+        self.optimizer = ppo.make_optimizer(self.cfg)
 
         # Initialize neural network parameters and TrainState
         self.key, init_key = jax.random.split(self.key)
@@ -278,9 +245,8 @@ class OnPolicyRunner:
 
             # Collect rollout trajectory
             (next_env_state, next_obs), rollout = _collect_rollout(
-                runner_state.train_state.apply_fn,
                 self.vec_env.step,
-                runner_state.train_state.params,
+                runner_state.train_state,
                 runner_state.normalizer,
                 runner_state.env_state,
                 runner_state.obs,
@@ -290,45 +256,16 @@ class OnPolicyRunner:
                 ctx=ctx,
             )
 
-            # Calculate advantages & returns, bootstrapping from the final obs
-            norm_next_obs = runner_state.normalizer.normalize(next_obs)
-            _, _, last_val = runner_state.train_state.apply_fn(
-                {"params": runner_state.train_state.params},
-                norm_next_obs.actor,
-                norm_next_obs.critic,
-            )
-            advantages, targets = calculate_gae(
-                rewards=rollout.reward,
-                values=rollout.value,
-                terminated=rollout.terminated,
-                truncated=rollout.truncated,
-                last_val=last_val,
-                gamma=self.cfg.gamma,
-                lam=self.cfg.lam,
-            )
-
-            batch = Batch(
-                obs=runner_state.normalizer.normalize(rollout.obs),
-                action=rollout.action,
-                log_prob=rollout.log_prob,
-                mean=rollout.mean,
-                std=rollout.std,
-                value=rollout.value,
-                advantage=advantages,
-                target=targets,
-            )
-            new_train_state, update_metrics = ppo_update(
-                runner_state.train_state, batch, update_key, self.cfg
-            )
-            all_metrics = _compute_metrics(
+            # PPO update (advantages, then minibatch SGD) and normalizer update
+            new_train_state, new_normalizer, update_metrics = ppo.update(
+                runner_state.train_state,
+                runner_state.normalizer,
                 rollout,
-                update_metrics,
-                learning_rate=get_lr(new_train_state, self.cfg),
-                num_devices=num_devices,
+                next_obs,
+                update_key,
+                self.cfg,
             )
-
-            # Update normalizer stats for the next iteration
-            new_normalizer = runner_state.normalizer.update(rollout.obs)
+            all_metrics = _compute_metrics(rollout, update_metrics, num_devices)
 
             next_runner_state = RunnerState(
                 train_state=new_train_state,
