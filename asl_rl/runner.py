@@ -143,8 +143,6 @@ class OnPolicyRunner:
         self._update_step = self._build_update_step()
 
     def _build_update_step(self):
-        num_devices = self.num_devices
-
         def update_step(runner_state: RunnerState, ctx):
             next_key, local_key = jax.random.split(runner_state.key)
             # Maintain randomness across devices even though the key is replicated
@@ -173,7 +171,7 @@ class OnPolicyRunner:
                 update_key,
                 self.cfg,
             )
-            all_metrics = _compute_metrics(rollout, update_metrics, num_devices)
+            all_metrics = _compute_metrics(rollout, update_metrics, self.num_devices)
 
             next_runner_state = RunnerState(
                 train_state=new_train_state,
