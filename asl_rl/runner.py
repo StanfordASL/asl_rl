@@ -50,6 +50,23 @@ class Transition(NamedTuple):
     info: dict[str, jax.Array]
 
 
+class RunnerState(NamedTuple):
+    train_state: TrainState
+    normalizer: Normalizer
+    env_state: Any
+    obs: Observation
+    key: jax.Array
+
+
+RUNNER_STATE_PARTITION_SPECS = RunnerState(
+    train_state=P(),
+    normalizer=P(),
+    env_state=P(DEVICE_AXIS),
+    obs=P(DEVICE_AXIS),
+    key=P(),
+)
+
+
 def _collect_rollout(
     apply_fn: Callable,  # ({"params": p}, actor_obs, critic_obs) -> (mean, std, value)
     step_fn: Any,  # vec_env.step
@@ -253,8 +270,9 @@ class OnPolicyRunner:
     def _build_update_step(self):
         num_devices = self.num_devices
 
-        def update_step(train_state, normalizer, env_state, last_obs, key, ctx):
-            next_key, local_key = jax.random.split(key)
+        def update_step(runner_state: RunnerState, ctx):
+            train_state, normalizer = runner_state.train_state, runner_state.normalizer
+            next_key, local_key = jax.random.split(runner_state.key)
             # Maintain randomness across devices even though the key is replicated
             local_key = jax.random.fold_in(local_key, jax.lax.axis_index(DEVICE_AXIS))
             rollout_key, update_key = jax.random.split(local_key)
@@ -265,8 +283,8 @@ class OnPolicyRunner:
                 self.vec_env.step,
                 train_state.params,
                 normalizer,
-                env_state,
-                last_obs,
+                runner_state.env_state,
+                runner_state.obs,
                 rollout_key,
                 num_steps=self.num_steps,
                 num_envs=self.num_envs_per_device,
@@ -275,13 +293,13 @@ class OnPolicyRunner:
             )
 
             # Calculate advantages & returns, bootstrapping from the final obs
-            norm_last_obs = (
+            norm_next_obs = (
                 normalizer.normalize(next_obs) if self.obs_normalization else next_obs
             )
             _, _, last_val = train_state.apply_fn(
                 {"params": train_state.params},
-                norm_last_obs.actor,
-                norm_last_obs.critic,
+                norm_next_obs.actor,
+                norm_next_obs.critic,
             )
             advantages, targets = calculate_gae(
                 rewards=rollout.reward,
@@ -307,13 +325,13 @@ class OnPolicyRunner:
                 advantage=advantages,
                 target=targets,
             )
-            train_state, update_metrics = ppo_update(
+            new_train_state, update_metrics = ppo_update(
                 train_state, batch, update_key, self.cfg
             )
             all_metrics = _compute_metrics(
                 rollout,
                 update_metrics,
-                learning_rate=get_lr(train_state, self.cfg),
+                learning_rate=get_lr(new_train_state, self.cfg),
                 num_devices=num_devices,
             )
 
@@ -327,14 +345,14 @@ class OnPolicyRunner:
             else:
                 new_normalizer = normalizer
 
-            return (
-                train_state,
-                new_normalizer,
-                next_env_state,
-                next_obs,
-                next_key,
-                all_metrics,
+            next_runner_state = RunnerState(
+                train_state=new_train_state,
+                normalizer=new_normalizer,
+                env_state=next_env_state,
+                obs=next_obs,
+                key=next_key,
             )
+            return next_runner_state, all_metrics
 
         # Note: we always use sharding, even on a single device
         # (less complicated code with no noticeable performance gap)
@@ -342,12 +360,12 @@ class OnPolicyRunner:
             jax.shard_map(
                 update_step,
                 mesh=self.mesh,
-                in_specs=(P(), P(), P(DEVICE_AXIS), P(DEVICE_AXIS), P(), P()),
-                out_specs=(P(), P(), P(DEVICE_AXIS), P(DEVICE_AXIS), P(), P()),
+                in_specs=(RUNNER_STATE_PARTITION_SPECS, P()),
+                out_specs=(RUNNER_STATE_PARTITION_SPECS, P()),
                 check_vma=False,  # TODO: Check if needed (MJX-Warp)
             ),
-            # Allow XLA to reuse rollout / env state buffers in place
-            donate_argnums=(0, 1, 2, 3, 4),
+            # Allow XLA to reuse the runner state buffers in place
+            donate_argnums=0,
         )
         return update_step_jit
 
@@ -356,7 +374,7 @@ class OnPolicyRunner:
         reset_keys = jax.device_put(
             jax.random.split(reset_key, self.num_envs), self.sharded
         )
-        last_obs, env_state = self._reset(reset_keys, self.env_ctx)
+        obs, env_state = self._reset(reset_keys, self.env_ctx)
 
         if self.multi_device:
             print(
@@ -369,20 +387,17 @@ class OnPolicyRunner:
         train_state, normalizer = jax.tree.map(
             jnp.copy, (self.train_state, self.normalizer)
         )
-        train_state = jax.device_put(train_state, self.replicated)
-        normalizer = jax.device_put(normalizer, self.replicated)
-        training_key = jax.device_put(training_key, self.replicated)
+        runner_state = RunnerState(
+            train_state=jax.device_put(train_state, self.replicated),
+            normalizer=jax.device_put(normalizer, self.replicated),
+            env_state=env_state,
+            obs=obs,
+            key=jax.device_put(training_key, self.replicated),
+        )
 
         print("Compiling training loop...")
         start_compile = time.time()
-        compiled_update = self._update_step.lower(
-            train_state,
-            normalizer,
-            env_state,
-            last_obs,
-            training_key,
-            self.env_ctx,
-        ).compile()
+        compiled_update = self._update_step.lower(runner_state, self.env_ctx).compile()
         compile_time = time.time() - start_compile
         print(f"Compilation finished in {compile_time:.2f} seconds.")
 
@@ -397,21 +412,7 @@ class OnPolicyRunner:
         interval_start = time.time()
         iters_since_log = 0
         for iteration in range(first_iteration, last_iteration + 1):
-            (
-                train_state,
-                normalizer,
-                env_state,
-                last_obs,
-                training_key,
-                metrics,
-            ) = compiled_update(
-                train_state,
-                normalizer,
-                env_state,
-                last_obs,
-                training_key,
-                self.env_ctx,
-            )
+            runner_state, metrics = compiled_update(runner_state, self.env_ctx)
             iters_since_log += 1
 
             should_save = self._is_save_iteration(iteration)
@@ -431,23 +432,23 @@ class OnPolicyRunner:
             if should_save:
                 self.save(
                     os.path.join(self.log_dir, f"model_{iteration}.pkl"),
-                    train_state,
-                    normalizer,
+                    runner_state.train_state,
+                    runner_state.normalizer,
                     iteration,
                 )
                 interval_start = time.time()
 
-        self.train_state = train_state
-        self.normalizer = normalizer
+        self.train_state = runner_state.train_state
+        self.normalizer = runner_state.normalizer
         self.current_learning_iteration = last_iteration
-        self.key = training_key
+        self.key = runner_state.key
 
         # Final save, unless the last iteration already landed on a save interval
         if not self._is_save_iteration(last_iteration):
             self.save(
                 os.path.join(self.log_dir, f"model_{last_iteration}.pkl"),
-                train_state,
-                normalizer,
+                self.train_state,
+                self.normalizer,
                 last_iteration,
             )
 
