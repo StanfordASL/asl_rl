@@ -238,43 +238,43 @@ class TrackingEnv(Environment):
         self.cfg = cfg
         m = mujoco.MjModel.from_xml_path(str(g1.SCENE_XML))
         m.opt.timestep = cfg.sim_dt
-        self._mj_model = m
-        self._mjx_model = mjx.put_model(m, impl="warp")
+        self.mj_model = m
+        self.mjx_model = mjx.put_model(m, impl="warp")
         # Data buffers are allocated once and only their state fields are
         # overwritten on reset (allocating inside the traced reset leaks memory)
-        self._data_template = mjx.make_data(
+        self.data_template = mjx.make_data(
             m,
             impl="warp",
             naconmax=nconmax * num_envs_per_device,
             njmax=njmax,
         )
-        self._n_substeps = round(cfg.ctrl_dt / cfg.sim_dt)
-        self._nu = m.nu
+        self.n_substeps = round(cfg.ctrl_dt / cfg.sim_dt)
+        self.nu = m.nu
 
-        self._default_pose = jnp.array(m.keyframe("home").qpos[7:])
-        self._action_scale = jnp.array(g1.ACTION_SCALE)
-        self._soft_lowers, self._soft_uppers = soft_joint_limits(
+        self.default_pose = jnp.array(m.keyframe("home").qpos[7:])
+        self.action_scale = jnp.array(g1.ACTION_SCALE)
+        self.soft_lowers, self.soft_uppers = soft_joint_limits(
             m, cfg.soft_joint_pos_limit_factor
         )
 
-        self._body_ids = np.array([m.body(n).id for n in g1.TRACKED_BODY_NAMES])
-        self._body_rootid = jnp.array(m.body_rootid)
-        self._linvel_adr = int(m.sensor(g1.LOCAL_LINVEL_SENSOR).adr[0])
-        self._gyro_adr = int(m.sensor(g1.GYRO_SENSOR).adr[0])
+        self.body_ids = np.array([m.body(n).id for n in g1.TRACKED_BODY_NAMES])
+        self.body_rootid = jnp.array(m.body_rootid)
+        self.linvel_adr = int(m.sensor(g1.LOCAL_LINVEL_SENSOR).adr[0])
+        self.gyro_adr = int(m.sensor(g1.GYRO_SENSOR).adr[0])
 
-        self._motion = MotionLoader(cfg.motion_file, self._body_ids)
-        self._num_frames = self._motion.time_step_total
-        self._sampler = AdaptiveSampler(
-            num_frames=self._num_frames,
-            num_bins=self._num_frames // round(1 / cfg.ctrl_dt) + 1,
+        self.motion = MotionLoader(cfg.motion_file, self.body_ids)
+        self.num_frames = self.motion.time_step_total
+        self.sampler = AdaptiveSampler(
+            num_frames=self.num_frames,
+            num_bins=self.num_frames // round(1 / cfg.ctrl_dt) + 1,
             kernel_size=cfg.adaptive_kernel_size,
             kernel_decay=cfg.adaptive_kernel_decay,
             uniform_ratio=cfg.adaptive_uniform_ratio,
             ema_alpha=cfg.adaptive_ema_alpha,
             pool_axis=ENV_AXIS,
         )
-        self._randomizer = DomainRandomizer(
-            nu=self._nu,
+        self.randomizer = DomainRandomizer(
+            nu=self.nu,
             torso_body_id=m.body(g1.COM_RANDOMIZATION_BODY).id,
             foot_geom_ids=tuple(m.geom(n).id for n in g1.FOOT_GEOM_NAMES),
             com_offset_half=cfg.dr_com_offset_half,
@@ -284,13 +284,13 @@ class TrackingEnv(Environment):
 
     @property
     def action_dim(self) -> int:
-        return self._nu
+        return self.nu
 
     def _frame(self, state: TrackingState) -> jax.Array:
-        return jnp.minimum(state.start_frame + state.step, self._num_frames - 1)
+        return jnp.minimum(state.start_frame + state.step, self.num_frames - 1)
 
     def reset(self, key: jax.Array, ctx=None) -> tuple[Observation, TrackingState]:
-        return self._reset(key, self._sampler.init())
+        return self._reset(key, self.sampler.init())
 
     def reset_from(self, key: jax.Array, state: TrackingState, ctx=None):
         # Carry the start-frame failure statistics into the next episode
@@ -302,13 +302,13 @@ class TrackingEnv(Environment):
             key, 6
         )
 
-        dr_params = self._randomizer.sample(dr_key)
-        model = self._randomizer.randomize_model(self._mjx_model, dr_params)
-        frame = self._sampler.sample(failure_ema, frame_key)
+        dr_params = self.randomizer.sample(dr_key)
+        model = self.randomizer.randomize_model(self.mjx_model, dr_params)
+        frame = self.sampler.sample(failure_ema, frame_key)
         qpos, qvel = reference_state(
-            self._motion, frame, cfg, self._soft_lowers, self._soft_uppers, rsi_key
+            self.motion, frame, cfg, self.soft_lowers, self.soft_uppers, rsi_key
         )
-        data = self._data_template.replace(qpos=qpos, qvel=qvel, ctrl=qpos[7:])
+        data = self.data_template.replace(qpos=qpos, qvel=qvel, ctrl=qpos[7:])
         data = mjx.forward(model, data)
 
         push_interval = jax.random.uniform(
@@ -321,7 +321,7 @@ class TrackingEnv(Environment):
             data=data,
             start_frame=frame,
             step=jnp.array(0, dtype=jnp.int32),
-            last_act=jnp.zeros(self._nu),
+            last_act=jnp.zeros(self.nu),
             action_delay=jax.random.randint(delay_key, (), low, high + 1),
             push_interval_steps=jnp.round(push_interval / cfg.ctrl_dt).astype(
                 jnp.int32
@@ -333,7 +333,7 @@ class TrackingEnv(Environment):
 
     def step(self, key: jax.Array, state: TrackingState, action: jax.Array, ctx=None):
         push_key, obs_key = jax.random.split(key)
-        model = self._randomizer.randomize_model(self._mjx_model, state.dr_params)
+        model = self.randomizer.randomize_model(self.mjx_model, state.dr_params)
         data = push(
             state.data,
             state.step,
@@ -351,10 +351,10 @@ class TrackingEnv(Environment):
         reward = jnp.nan_to_num(sum(terms.values()) * self.cfg.ctrl_dt)
         reward = jnp.clip(reward, -self.cfg.reward_clip, self.cfg.reward_clip)
         truncated = (next_state.step >= self.cfg.episode_length) | (
-            frame >= self._num_frames - 1
+            frame >= self.num_frames - 1
         )
         next_state = next_state.replace(
-            sampler_failure_ema=self._sampler.update(
+            sampler_failure_ema=self.sampler.update(
                 state.sampler_failure_ema, frame, terminated
             )
         )
@@ -366,7 +366,7 @@ class TrackingEnv(Environment):
         }
         info |= {
             f"sampler/{k}": v
-            for k, v in self._sampler.metrics(next_state.sampler_failure_ema).items()
+            for k, v in self.sampler.metrics(next_state.sampler_failure_ema).items()
         }
         obs = self._get_obs(next_state, frame, obs_key)
         return obs, next_state, reward, terminated, truncated, info
@@ -375,31 +375,31 @@ class TrackingEnv(Environment):
         def substep(d, i):
             delayed = jnp.where(i < state.action_delay, state.last_act, action)
             ctrl = (
-                self._default_pose
-                + delayed * self._action_scale
+                self.default_pose
+                + delayed * self.action_scale
                 - state.dr_params.encoder_bias
             )
             return mjx.step(model, d.replace(ctrl=ctrl)), None
 
-        data, _ = jax.lax.scan(substep, data, jnp.arange(self._n_substeps))
+        data, _ = jax.lax.scan(substep, data, jnp.arange(self.n_substeps))
         return mjx.forward(model, data)  # refresh xpos, sensors, ... for the obs
 
     def _get_obs(self, state: TrackingState, frame, key) -> Observation:
         cfg, data = self.cfg, state.data
-        body_pos_w, body_quat_w = data.xpos[self._body_ids], data.xquat[self._body_ids]
+        body_pos_w, body_quat_w = data.xpos[self.body_ids], data.xquat[self.body_ids]
         anchor_pos, anchor_quat = body_pos_w[g1.ANCHOR_IDX], body_quat_w[g1.ANCHOR_IDX]
-        ang_vel = data.sensordata[self._gyro_adr : self._gyro_adr + 3]
-        lin_vel = data.sensordata[self._linvel_adr : self._linvel_adr + 3]
-        joint_pos = data.qpos[7:] - self._default_pose
+        ang_vel = data.sensordata[self.gyro_adr : self.gyro_adr + 3]
+        lin_vel = data.sensordata[self.linvel_adr : self.linvel_adr + 3]
+        joint_pos = data.qpos[7:] - self.default_pose
         joint_vel = data.qvel[6:]
-        anchor_ori = anchor_orientation_6d(self._motion, frame, anchor_quat)
+        anchor_ori = anchor_orientation_6d(self.motion, frame, anchor_quat)
 
         def noisy(x, scale, k):
             return x + jax.random.uniform(k, x.shape, minval=-scale, maxval=scale)
 
         k = jax.random.split(key, 4)
         actor = actor_observation(
-            self._motion,
+            self.motion,
             frame,
             noisy(anchor_ori, cfg.noise_anchor_ori, k[0]),
             noisy(ang_vel, cfg.noise_base_ang_vel, k[1]),
@@ -413,8 +413,8 @@ class TrackingEnv(Environment):
         anchor_pos_b, _ = mu.subtract_frame_transforms(
             anchor_pos,
             anchor_quat,
-            self._motion.body_pos_w[frame, g1.ANCHOR_IDX],
-            self._motion.body_quat_w[frame, g1.ANCHOR_IDX],
+            self.motion.body_pos_w[frame, g1.ANCHOR_IDX],
+            self.motion.body_quat_w[frame, g1.ANCHOR_IDX],
         )
         body_pos_b, body_quat_b = mu.subtract_frame_transforms(
             jnp.broadcast_to(anchor_pos, body_pos_w.shape),
@@ -424,8 +424,8 @@ class TrackingEnv(Environment):
         )
         critic = jnp.concatenate(
             [
-                self._motion.joint_pos[frame],
-                self._motion.joint_vel[frame],
+                self.motion.joint_pos[frame],
+                self.motion.joint_vel[frame],
                 anchor_pos_b,
                 anchor_ori,
                 body_pos_b.reshape(-1),
@@ -446,20 +446,20 @@ class TrackingEnv(Environment):
         return Observation(actor=clean(actor), critic=clean(critic))
 
     def _reward_terms(self, state: TrackingState, frame, action, prev_action) -> dict:
-        cfg, data, motion = self.cfg, state.data, self._motion
-        body_pos, body_quat = data.xpos[self._body_ids], data.xquat[self._body_ids]
+        cfg, data, motion = self.cfg, state.data, self.motion
+        body_pos, body_quat = data.xpos[self.body_ids], data.xquat[self.body_ids]
         anchor_pos, anchor_quat = body_pos[g1.ANCHOR_IDX], body_quat[g1.ANCHOR_IDX]
         ref_anchor_pos = motion.body_pos_w[frame, g1.ANCHOR_IDX]
         ref_anchor_quat = motion.body_quat_w[frame, g1.ANCHOR_IDX]
         target_pos, target_quat = anchored_body_poses(
             motion, frame, anchor_pos, anchor_quat
         )
-        lin_vel, ang_vel = body_vel_w(data, self._body_ids, self._body_rootid)
+        lin_vel, ang_vel = body_vel_w(data, self.body_ids, self.body_rootid)
 
         qpos = data.qpos[7:]
         joint_limit = jnp.sum(
-            jnp.clip(self._soft_lowers - qpos, min=0.0)
-            + jnp.clip(qpos - self._soft_uppers, min=0.0)
+            jnp.clip(self.soft_lowers - qpos, min=0.0)
+            + jnp.clip(qpos - self.soft_uppers, min=0.0)
         )
         return {
             "root_pos": exp_reward(
@@ -497,10 +497,10 @@ class TrackingEnv(Environment):
         }
 
     def _failures(self, state: TrackingState, frame) -> dict[str, jax.Array]:
-        cfg, data, motion = self.cfg, state.data, self._motion
+        cfg, data, motion = self.cfg, state.data, self.motion
         anchor = g1.ANCHOR_IDX
         ee = np.array(g1.EE_IDX)
-        body_pos, body_quat = data.xpos[self._body_ids], data.xquat[self._body_ids]
+        body_pos, body_quat = data.xpos[self.body_ids], data.xquat[self.body_ids]
         ref_anchor_pos = motion.body_pos_w[frame, anchor]
         ref_anchor_quat = motion.body_quat_w[frame, anchor]
         target_pos, _ = anchored_body_poses(
@@ -522,9 +522,9 @@ class TrackingEnv(Environment):
         }
 
     def _metrics(self, state: TrackingState, frame) -> dict[str, jax.Array]:
-        data, motion = state.data, self._motion
+        data, motion = state.data, self.motion
         anchor = g1.ANCHOR_IDX
-        body_pos, body_quat = data.xpos[self._body_ids], data.xquat[self._body_ids]
+        body_pos, body_quat = data.xpos[self.body_ids], data.xquat[self.body_ids]
         target_pos, target_quat = anchored_body_poses(
             motion, frame, body_pos[anchor], body_quat[anchor]
         )
