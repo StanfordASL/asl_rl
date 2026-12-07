@@ -12,7 +12,7 @@ import math_utils as mu
 import mujoco
 import numpy as np
 from adaptive_sampling import AdaptiveSampler
-from domain_randomization import DomainRandomization, DomainRandomizer
+from domain_randomization import DRParams, DomainRandomizer
 from flax import struct
 from motion import MotionLoader
 from mujoco import mjx
@@ -220,7 +220,7 @@ class TrackingState:
     last_act: jax.Array
     action_delay: jax.Array
     push_interval_steps: jax.Array
-    dr: DomainRandomization
+    dr_params: DRParams
     sampler_failure_ema: jax.Array
 
 
@@ -302,8 +302,8 @@ class TrackingEnv(Environment):
             key, 6
         )
 
-        dr = self._randomizer.sample(dr_key)
-        model = self._randomizer.randomize_model(self._mjx_model, dr)
+        dr_params = self._randomizer.sample(dr_key)
+        model = self._randomizer.randomize_model(self._mjx_model, dr_params)
         frame = self._sampler.sample(failure_ema, frame_key)
         qpos, qvel = reference_state(
             self._motion, frame, cfg, self._soft_lowers, self._soft_uppers, rsi_key
@@ -326,14 +326,14 @@ class TrackingEnv(Environment):
             push_interval_steps=jnp.round(push_interval / cfg.ctrl_dt).astype(
                 jnp.int32
             ),
-            dr=dr,
+            dr_params=dr_params,
             sampler_failure_ema=failure_ema,
         )
         return self._get_obs(state, frame, obs_key), state
 
     def step(self, key: jax.Array, state: TrackingState, action: jax.Array, ctx=None):
         push_key, obs_key = jax.random.split(key)
-        model = self._randomizer.randomize_model(self._mjx_model, state.dr)
+        model = self._randomizer.randomize_model(self._mjx_model, state.dr_params)
         data = push(
             state.data,
             state.step,
@@ -377,7 +377,7 @@ class TrackingEnv(Environment):
             ctrl = (
                 self._default_pose
                 + delayed * self._action_scale
-                - state.dr.encoder_bias
+                - state.dr_params.encoder_bias
             )
             return mjx.step(model, d.replace(ctrl=ctrl)), None
 
@@ -404,7 +404,7 @@ class TrackingEnv(Environment):
             noisy(anchor_ori, cfg.noise_anchor_ori, k[0]),
             noisy(ang_vel, cfg.noise_base_ang_vel, k[1]),
             # The actor reads biased encoders; the critic the true joint positions
-            noisy(joint_pos + state.dr.encoder_bias, cfg.noise_joint_pos, k[2]),
+            noisy(joint_pos + state.dr_params.encoder_bias, cfg.noise_joint_pos, k[2]),
             noisy(joint_vel, cfg.noise_joint_vel, k[3]),
             state.last_act,
         )

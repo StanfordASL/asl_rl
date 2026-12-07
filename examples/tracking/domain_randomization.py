@@ -12,7 +12,7 @@ from mujoco import mjx
 
 
 @struct.dataclass
-class DomainRandomization:
+class DRParams:
     """Sampled DR parameters for a single tracking env"""
 
     com_offset: jax.Array
@@ -42,7 +42,7 @@ class DomainRandomizer:
     encoder_bias_range: tuple[float, float]
     """Range of additive per-joint position bias to sample from, in radians"""
 
-    def sample(self, key: jax.Array) -> DomainRandomization:
+    def sample(self, key: jax.Array) -> DRParams:
         """Sample one environment's DR parameters"""
 
         com_key, friction_key, bias_key = jax.random.split(key, 3)
@@ -62,17 +62,19 @@ class DomainRandomizer:
             minval=self.encoder_bias_range[0],
             maxval=self.encoder_bias_range[1],
         )
-        return DomainRandomization(
+        return DRParams(
             com_offset=com_offset,
             foot_friction=foot_friction,
             encoder_bias=encoder_bias,
         )
 
-    def randomize_model(self, model: mjx.Model, dr: DomainRandomization) -> mjx.Model:
+    def randomize_model(self, model: mjx.Model, dr_params: DRParams) -> mjx.Model:
         """Return a copy of the model with DR terms applied"""
         foot_geom_ids = jnp.array(self.foot_geom_ids)
-        body_ipos = model.body_ipos.at[self.torso_body_id].add(dr.com_offset)
-        geom_friction = model.geom_friction.at[foot_geom_ids, 0].set(dr.foot_friction)
+        body_ipos = model.body_ipos.at[self.torso_body_id].add(dr_params.com_offset)
+        geom_friction = model.geom_friction.at[foot_geom_ids, 0].set(
+            dr_params.foot_friction
+        )
         return model.tree_replace(
             {"body_ipos": body_ipos, "geom_friction": geom_friction}
         )
