@@ -36,7 +36,7 @@ def load_policy(
         save = pickle.load(f)
 
     cfg = save["cfg"]
-    params = jax.tree_util.tree_map(jnp.asarray, save["params"])
+    params = jax.tree.map(jnp.asarray, save["params"])
 
     if network is None:
         spec = save.get("network")

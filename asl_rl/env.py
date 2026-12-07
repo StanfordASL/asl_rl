@@ -145,10 +145,8 @@ class AutoResetWrapper:
             return jnp.where(done, reset_v, step_v)
 
         # Select reset state/obs if done is True
-        final_obs = jax.tree_util.tree_map(
-            where_done, reset_obs, obs, is_leaf=_has_where
-        )
-        final_state = jax.tree_util.tree_map(
+        final_obs = jax.tree.map(where_done, reset_obs, obs, is_leaf=_has_where)
+        final_state = jax.tree.map(
             where_done, reset_state, next_state, is_leaf=_has_where
         )
 

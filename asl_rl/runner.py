@@ -221,7 +221,7 @@ class OnPolicyRunner:
             jax.random.split(probe_key, self.num_envs), self.sharded
         )
         batch_obs, _ = jax.eval_shape(self._reset, probe_keys, self.env_ctx)
-        obs_template = jax.tree_util.tree_map(
+        obs_template = jax.tree.map(
             lambda x: jnp.zeros(x.shape[1:], x.dtype), batch_obs
         )
 
@@ -320,7 +320,7 @@ class OnPolicyRunner:
             # Update normalizer stats for the next iteration (one running
             # mean/var per observation leaf).
             if self.obs_normalization:
-                flat_obs = jax.tree_util.tree_map(
+                flat_obs = jax.tree.map(
                     lambda x: x.reshape(-1, x.shape[-1]), rollout.obs
                 )
                 new_normalizer = normalizer.update(flat_obs)
@@ -486,12 +486,12 @@ class OnPolicyRunner:
         normalizer: Any,
         iteration: int,
     ):
-        opt_state = jax.tree_util.tree_map(np.asarray, train_state.opt_state)
+        opt_state = jax.tree.map(np.asarray, train_state.opt_state)
         save_dict = {
-            "params": jax.tree_util.tree_map(np.asarray, train_state.params),
+            "params": jax.tree.map(np.asarray, train_state.params),
             "opt_state": serialization.to_state_dict(opt_state),
             "normalizer": serialization.to_state_dict(
-                jax.tree_util.tree_map(np.asarray, normalizer)
+                jax.tree.map(np.asarray, normalizer)
             ),
             "iter": iteration,
             "obs_shapes": self.obs_shapes,
@@ -509,17 +509,17 @@ class OnPolicyRunner:
         with open(path, "rb") as f:
             save_dict = pickle.load(f)
 
-        params = jax.tree_util.tree_map(jnp.asarray, save_dict["params"])
+        params = jax.tree.map(jnp.asarray, save_dict["params"])
         opt_state = serialization.from_state_dict(
             self.train_state.opt_state, save_dict["opt_state"]
         )
-        opt_state = jax.tree_util.tree_map(jnp.asarray, opt_state)
+        opt_state = jax.tree.map(jnp.asarray, opt_state)
         self.train_state = self.train_state.replace(params=params, opt_state=opt_state)
 
         normalizer = serialization.from_state_dict(
             self.normalizer, save_dict["normalizer"]
         )
-        self.normalizer = jax.tree_util.tree_map(jnp.asarray, normalizer)
+        self.normalizer = jax.tree.map(jnp.asarray, normalizer)
         self.current_learning_iteration = save_dict["iter"]
         # Fresh RNG stream per resume point
         self.key = jax.random.fold_in(self.key, self.current_learning_iteration)

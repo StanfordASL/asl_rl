@@ -208,13 +208,11 @@ def ppo_update(
 
     # Flatten (num_steps, num_envs, *) into a single batch axis
     batch_size = batch.action.shape[0] * batch.action.shape[1]
-    flat_batch = jax.tree_util.tree_map(
-        lambda x: x.reshape(batch_size, *x.shape[2:]), batch
-    )
+    flat_batch = jax.tree.map(lambda x: x.reshape(batch_size, *x.shape[2:]), batch)
 
     def _update_epoch(train_state, perm_key):
         permutation = jax.random.permutation(perm_key, batch_size)
-        minibatches = jax.tree_util.tree_map(
+        minibatches = jax.tree.map(
             lambda x: jnp.take(x, permutation, axis=0).reshape(
                 (cfg.num_minibatches, -1) + x.shape[1:]
             ),
@@ -228,9 +226,7 @@ def ppo_update(
             )
 
             # Average gradients across devices
-            grads = jax.tree_util.tree_map(
-                lambda x: jax.lax.pmean(x, DEVICE_AXIS), grads
-            )
+            grads = jax.tree.map(lambda x: jax.lax.pmean(x, DEVICE_AXIS), grads)
 
             # Adaptive LR towards a desired KL
             if cfg.schedule == "adaptive":

@@ -11,7 +11,7 @@ def tree_to_float32(tree: Any) -> Any:
         x = jnp.asarray(x)
         return x.astype(jnp.float32) if jnp.issubdtype(x.dtype, jnp.floating) else x
 
-    return jax.tree_util.tree_map(cast, tree)
+    return jax.tree.map(cast, tree)
 
 
 def replicate_attrs(obj, sharding, _seen=None):
