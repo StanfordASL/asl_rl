@@ -83,7 +83,7 @@ Exact timing comparisons will be GPU-dependent, and env-dependent. If your MuJoC
 
 ## Citation
 
-I haven't yet put out a paper about `asl-rl` and I'm not sure if I will. But, if it is relevant to your work, consider citing *Safety-Conditioned Motion Tracking for Humanoid Robots*, which was the first paper to use `asl-rl` for training humanoid tracking policies with collision avoidance:
+I haven't yet put out a paper about `asl-rl`, but, if it is relevant to your work, consider citing *Safety-Conditioned Motion Tracking for Humanoid Robots* -- this was the first paper to use `asl-rl` for training humanoid tracking policies with collision avoidance:
 
 ```
 @article{morton2026safetracking,
