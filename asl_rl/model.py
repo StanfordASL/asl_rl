@@ -3,6 +3,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 import flax.linen as nn
+import jax
 import jax.numpy as jnp
 from flax.linen.initializers import constant, orthogonal
 
@@ -17,8 +18,8 @@ class ActorCritic(nn.Module):
     init_std: float = 1.0
 
     def _mlp(
-        self, x: jnp.ndarray, act_fn: Callable, hidden_dims: Sequence[int]
-    ) -> jnp.ndarray:
+        self, x: jax.Array, act_fn: Callable, hidden_dims: Sequence[int]
+    ) -> jax.Array:
         for dim in hidden_dims:
             x = nn.Dense(
                 dim, kernel_init=orthogonal(jnp.sqrt(2)), bias_init=constant(0.0)
@@ -28,8 +29,8 @@ class ActorCritic(nn.Module):
 
     @nn.compact
     def __call__(
-        self, actor_obs: jnp.ndarray, critic_obs: jnp.ndarray = None
-    ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+        self, actor_obs: jax.Array, critic_obs: jax.Array = None
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
         # Returns (action_mean, action_std, value): a diagonal Gaussian policy
         # with mean and std of shape (..., action_dim), and value of shape (...)
         if critic_obs is None:

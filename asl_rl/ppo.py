@@ -18,24 +18,24 @@ class Batch(NamedTuple):
     """
 
     obs: Observation  # (normalized) actor / critic observations
-    action: jnp.ndarray
-    log_prob: jnp.ndarray
-    mean: jnp.ndarray
-    std: jnp.ndarray
-    value: jnp.ndarray
-    advantage: jnp.ndarray  # raw GAE advantages (normalized inside ppo_update)
-    target: jnp.ndarray  # value target (returns)
+    action: jax.Array
+    log_prob: jax.Array
+    mean: jax.Array
+    std: jax.Array
+    value: jax.Array
+    advantage: jax.Array  # raw GAE advantages (normalized inside ppo_update)
+    target: jax.Array  # value target (returns)
 
 
 def calculate_gae(
-    rewards: jnp.ndarray,  # (num_steps, num_envs)
-    values: jnp.ndarray,  # (num_steps, num_envs)
-    terminated: jnp.ndarray,  # (num_steps, num_envs)
-    truncated: jnp.ndarray,  # (num_steps, num_envs)
-    last_val: jnp.ndarray,  # (num_envs,) value of the observation after the rollout
+    rewards: jax.Array,  # (num_steps, num_envs)
+    values: jax.Array,  # (num_steps, num_envs)
+    terminated: jax.Array,  # (num_steps, num_envs)
+    truncated: jax.Array,  # (num_steps, num_envs)
+    last_val: jax.Array,  # (num_envs,) value of the observation after the rollout
     gamma: float,
     lam: float,
-) -> tuple[jnp.ndarray, jnp.ndarray]:
+) -> tuple[jax.Array, jax.Array]:
     # Add next value back in advance of GAE zeroing it at the end of an episode.
     # Note: observations after truncations are lost, so V(s_t) is
     # used as a proxy for V(s_{t+1}) (as in rsl_rl)
@@ -68,27 +68,25 @@ def calculate_gae(
 _LOG_2PI = math.log(2.0 * math.pi)
 
 
-def gaussian_sample(key: jax.Array, mean: jnp.ndarray, std: jnp.ndarray) -> jnp.ndarray:
+def gaussian_sample(key: jax.Array, mean: jax.Array, std: jax.Array) -> jax.Array:
     return mean + std * jax.random.normal(key, mean.shape, mean.dtype)
 
 
-def gaussian_log_prob(
-    mean: jnp.ndarray, std: jnp.ndarray, x: jnp.ndarray
-) -> jnp.ndarray:
+def gaussian_log_prob(mean: jax.Array, std: jax.Array, x: jax.Array) -> jax.Array:
     z = (x - mean) / std
     return -jnp.sum(0.5 * jnp.square(z) + jnp.log(std) + 0.5 * _LOG_2PI, axis=-1)
 
 
-def gaussian_entropy(std: jnp.ndarray) -> jnp.ndarray:
+def gaussian_entropy(std: jax.Array) -> jax.Array:
     return jnp.sum(jnp.log(std) + 0.5 * (1.0 + _LOG_2PI), axis=-1)
 
 
 def gaussian_kl(
-    old_mean: jnp.ndarray,
-    old_std: jnp.ndarray,
-    new_mean: jnp.ndarray,
-    new_std: jnp.ndarray,
-) -> jnp.ndarray:
+    old_mean: jax.Array,
+    old_std: jax.Array,
+    new_mean: jax.Array,
+    new_std: jax.Array,
+) -> jax.Array:
     kl = (
         jnp.log(new_std / old_std)
         + (jnp.square(old_std) + jnp.square(old_mean - new_mean))
@@ -103,7 +101,7 @@ def ppo_loss_fn(
     apply_fn: Callable,
     batch: Batch,
     cfg: PPOConfig,
-) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
+) -> tuple[jax.Array, dict[str, jax.Array]]:
     new_mean, new_std, new_value = apply_fn(
         {"params": params}, batch.obs.actor, batch.obs.critic
     )
@@ -145,7 +143,7 @@ def ppo_loss_fn(
     }
 
 
-def normalize_advantages(advantages: jnp.ndarray) -> jnp.ndarray:
+def normalize_advantages(advantages: jax.Array) -> jax.Array:
     mean = jax.lax.pmean(jnp.mean(advantages), DEVICE_AXIS)
     variance = jax.lax.pmean(jnp.mean(jnp.square(advantages - mean)), DEVICE_AXIS)
     return (advantages - mean) / (jnp.sqrt(variance) + 1e-8)
@@ -171,20 +169,20 @@ def make_optimizer(cfg: PPOConfig) -> optax.GradientTransformation:
     )
 
 
-def get_lr(train_state: TrainState, cfg: PPOConfig) -> jnp.ndarray:
+def get_lr(train_state: TrainState, cfg: PPOConfig) -> jax.Array:
     if cfg.schedule == "adaptive":
         return train_state.opt_state.hyperparams["learning_rate"]
     return jnp.asarray(cfg.learning_rate)
 
 
-def _set_lr(train_state: TrainState, lr: jnp.ndarray) -> TrainState:
+def _set_lr(train_state: TrainState, lr: jax.Array) -> TrainState:
     opt_state = train_state.opt_state
     hyperparams = dict(opt_state.hyperparams)
     hyperparams["learning_rate"] = lr
     return train_state.replace(opt_state=opt_state._replace(hyperparams=hyperparams))
 
 
-def _adapt_lr(lr: jnp.ndarray, kl: jnp.ndarray, cfg: PPOConfig) -> jnp.ndarray:
+def _adapt_lr(lr: jax.Array, kl: jax.Array, cfg: PPOConfig) -> jax.Array:
     """rsl_rl-style KL-targeting LR update"""
     too_high = kl > cfg.desired_kl * 2.0
     too_low = (kl < cfg.desired_kl / 2.0) & (kl > 0.0)
@@ -198,7 +196,7 @@ def ppo_update(
     batch: Batch,
     key: jax.Array,
     cfg: PPOConfig,
-) -> tuple[TrainState, dict[str, jnp.ndarray]]:
+) -> tuple[TrainState, dict[str, jax.Array]]:
     """PPO epoch / minibatch SGD over a collected rollout.
 
     Returns the updated train state and per-minibatch metrics, each of shape

@@ -81,7 +81,7 @@ class MJWarpCartpoleEnv(Environment):
         return self._get_obs(state), state
 
     def step(
-        self, key: jax.Array, state: MJWarpCartpoleState, action: jnp.ndarray, ctx=None
+        self, key: jax.Array, state: MJWarpCartpoleState, action: jax.Array, ctx=None
     ) -> tuple[Observation, MJWarpCartpoleState, float, bool, bool, dict[str, Any]]:
         action = jnp.clip(action, -1.0, 1.0).astype(jnp.float32)
         data = state.data.replace(ctrl=action)
@@ -115,7 +115,7 @@ class MJWarpCartpoleEnv(Environment):
         )
         return Observation.symmetric(obs)
 
-    def _get_reward(self, q: jnp.ndarray, v: jnp.ndarray, u: float) -> float:
+    def _get_reward(self, q: jax.Array, v: jax.Array, u: float) -> float:
         upright = (jnp.cos(q[1]) + 1.0) / 2.0
         centered = (1.0 + self._gaussian_tolerance(q[0], margin=2.0)) / 2.0
         small_control = (4.0 + self._quadratic_tolerance(u, margin=1.0)) / 5.0

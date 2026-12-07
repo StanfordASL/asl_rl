@@ -9,8 +9,8 @@ from asl_rl.env import Environment, Observation
 
 @struct.dataclass
 class CartpoleState:
-    q: jnp.ndarray
-    v: jnp.ndarray
+    q: jax.Array
+    v: jax.Array
     time: int
 
 
@@ -76,8 +76,8 @@ class CartpoleEnv(Environment):
         return self._get_obs(state), state
 
     def step(
-        self, key: jax.Array, state: CartpoleState, action: jnp.ndarray, ctx=None
-    ) -> tuple[jnp.ndarray, CartpoleState, float, bool, bool, dict[str, Any]]:
+        self, key: jax.Array, state: CartpoleState, action: jax.Array, ctx=None
+    ) -> tuple[jax.Array, CartpoleState, float, bool, bool, dict[str, Any]]:
         action = jnp.clip(action, -1.0, 1.0)
 
         # Joint efforts (only on the cart, no torque on the pole)
@@ -141,7 +141,7 @@ class CartpoleEnv(Environment):
         )
         return Observation.symmetric(obs)
 
-    def _get_reward(self, q: jnp.ndarray, v: jnp.ndarray, u: float) -> float:
+    def _get_reward(self, q: jax.Array, v: jax.Array, u: float) -> float:
         upright = (jnp.cos(q[1]) + 1.0) / 2.0
         centered = (1.0 + self._gaussian_tolerance(q[0], margin=2.0)) / 2.0
         small_control = (4.0 + self._quadratic_tolerance(u, margin=1.0)) / 5.0

@@ -15,7 +15,7 @@ class Normalizer:
 
     mean: Any  # pytree
     var: Any  # pytree
-    count: jnp.ndarray
+    count: jax.Array
 
     @classmethod
     def create(cls, obs_sample) -> "Normalizer":

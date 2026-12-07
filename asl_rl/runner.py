@@ -38,16 +38,16 @@ from asl_rl.utils import replicate_attrs
 
 
 class Transition(NamedTuple):
-    terminated: jnp.ndarray  # (num_steps, num_envs)
-    truncated: jnp.ndarray  # (num_steps, num_envs)
-    action: jnp.ndarray  # (num_steps, num_envs, action_dim)
-    value: jnp.ndarray  # (num_steps, num_envs)
-    reward: jnp.ndarray  # (num_steps, num_envs)
-    log_prob: jnp.ndarray  # (num_steps, num_envs)
-    mean: jnp.ndarray  # (num_steps, num_envs, action_dim)
-    std: jnp.ndarray  # (num_steps, num_envs, action_dim)
+    terminated: jax.Array  # (num_steps, num_envs)
+    truncated: jax.Array  # (num_steps, num_envs)
+    action: jax.Array  # (num_steps, num_envs, action_dim)
+    value: jax.Array  # (num_steps, num_envs)
+    reward: jax.Array  # (num_steps, num_envs)
+    log_prob: jax.Array  # (num_steps, num_envs)
+    mean: jax.Array  # (num_steps, num_envs, action_dim)
+    std: jax.Array  # (num_steps, num_envs, action_dim)
     obs: Observation  # (num_steps, num_envs, obs_dim) for actor and critic
-    info: dict[str, jnp.ndarray]
+    info: dict[str, jax.Array]
 
 
 def _collect_rollout(
@@ -103,10 +103,10 @@ def _collect_rollout(
 
 def _compute_metrics(
     rollout: Transition,
-    update_metrics: dict[str, jnp.ndarray],
-    learning_rate: jnp.ndarray,
+    update_metrics: dict[str, jax.Array],
+    learning_rate: jax.Array,
     num_devices: int,
-) -> dict[str, jnp.ndarray]:
+) -> dict[str, jax.Array]:
     """Training metrics for one iteration, reduced across devices."""
     # Extract completed episode statistics
     completed_mask = rollout.info["episode_done"]

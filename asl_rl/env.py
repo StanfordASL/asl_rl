@@ -43,7 +43,7 @@ class Environment:
         return self.reset(key, ctx)
 
     def step(
-        self, key: jax.Array, state: State, action: jnp.ndarray, ctx=None
+        self, key: jax.Array, state: State, action: jax.Array, ctx=None
     ) -> tuple[Observation, State, float, bool, bool, dict[str, Any]]:
         raise NotImplementedError
 
@@ -82,7 +82,7 @@ class LogWrapper:
         return tree_to_float32(obs), LogWrapperState(env_state, jnp.float32(0.0), 0)
 
     def step(
-        self, key: jax.Array, state: LogWrapperState, action: jnp.ndarray, ctx=None
+        self, key: jax.Array, state: LogWrapperState, action: jax.Array, ctx=None
     ) -> tuple[Observation, LogWrapperState, float, bool, bool, dict[str, Any]]:
         obs, env_state, reward, terminated, truncated, info = self._env.step(
             key, state.env_state, action, ctx
@@ -126,7 +126,7 @@ class AutoResetWrapper:
         return self._env.reset(key, ctx)
 
     def step(
-        self, key: jax.Array, state: State, action: jnp.ndarray, ctx=None
+        self, key: jax.Array, state: State, action: jax.Array, ctx=None
     ) -> tuple[Observation, State, float, bool, bool, dict[str, Any]]:
         reset_key, step_key = jax.random.split(key)
         obs, next_state, reward, terminated, truncated, info = self._env.step(
@@ -169,10 +169,8 @@ class VecEnv:
         return self.reset_fn(keys, ctx)
 
     def step(
-        self, keys: jax.Array, state: State, action: jnp.ndarray, ctx=None
-    ) -> tuple[
-        Observation, State, jnp.ndarray, jnp.ndarray, jnp.ndarray, dict[str, Any]
-    ]:
+        self, keys: jax.Array, state: State, action: jax.Array, ctx=None
+    ) -> tuple[Observation, State, jax.Array, jax.Array, jax.Array, dict[str, Any]]:
         return self.step_fn(keys, state, action, ctx)
 
     @property
