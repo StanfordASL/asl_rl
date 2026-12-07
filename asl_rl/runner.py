@@ -119,7 +119,6 @@ class OnPolicyRunner:
 
         if isinstance(network, ActorCritic):
             assert network.action_dim == env.action_dim
-        self.network_spec = network.to_dict() if type(network) is ActorCritic else None
 
         # Initialize neural network parameters and TrainState
         self.key, init_key = jax.random.split(self.key)
@@ -134,9 +133,18 @@ class OnPolicyRunner:
         self.normalizer = Normalizer.create(
             obs_template, enabled=self.cfg.obs_normalization
         )
-        # Saved with checkpoints so inference can build inputs for any network
-        self.obs_shapes = {k: tuple(v.shape) for k, v in obs_template._asdict().items()}
         self.current_learning_iteration = 0
+
+        # Static metadata to include in saved checkpoints
+        self.checkpoint_metadata = {
+            "cfg": self.cfg.to_dict(),
+            # Store obs shapes for inferring input size
+            # (especially useful for custom networks)
+            "obs_shapes": {
+                k: tuple(v.shape) for k, v in obs_template._asdict().items()
+            },
+            "network": network.to_dict() if type(network) is ActorCritic else None,
+        }
 
     def _update_step(self, runner_state: RunnerState, ctx):
         next_key, local_key = jax.random.split(runner_state.key)
@@ -287,10 +295,7 @@ class OnPolicyRunner:
                 jax.tree.map(np.asarray, runner_state.normalizer)
             ),
             "iter": iteration,
-            "obs_shapes": self.obs_shapes,
-            "cfg": self.cfg.to_dict(),
-            "network": self.network_spec,
-        }
+        } | self.checkpoint_metadata
         os.makedirs(self.log_dir, exist_ok=True)
         with open(path, "wb") as f:
             pickle.dump(save_dict, f)
