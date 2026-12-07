@@ -117,16 +117,15 @@ class OnPolicyRunner:
             lambda x: jnp.zeros(x.shape[1:], x.dtype), batch_obs
         )
 
-        self.network = network
         if isinstance(network, ActorCritic):
             assert network.action_dim == env.action_dim
         self.network_spec = network.to_dict() if type(network) is ActorCritic else None
 
         # Initialize neural network parameters and TrainState
         self.key, init_key = jax.random.split(self.key)
-        variables = self.network.init(init_key, obs_template.actor, obs_template.critic)
+        variables = network.init(init_key, obs_template.actor, obs_template.critic)
         self.train_state = TrainState.create(
-            apply_fn=self.network.apply,
+            apply_fn=network.apply,
             params=variables["params"],
             tx=ppo.make_optimizer(self.cfg),
         )
