@@ -59,18 +59,18 @@ class OnPolicyRunner:
         self.log_dir = str(log_dir)
         self.logger = logger
 
-        # Wrap environment with LogWrapper and AutoResetWrapper
+        # Set up environment wrappers
         log_env = LogWrapper(env)
         reset_env = AutoResetWrapper(log_env)
         self.vec_env = VecEnv(reset_env)
 
+        # Set up sharding (even applies for a single device)
         available_devices = jax.local_devices()
         if self.cfg.num_devices > len(available_devices):
             raise ValueError(
                 f"Requested {self.cfg.num_devices} devices, but JAX only sees "
                 f"{len(available_devices)} local device(s)"
             )
-
         devices = available_devices[: self.cfg.num_devices]
         mesh = Mesh(np.array(devices), (DEVICE_AXIS,))
         self.sharded = NamedSharding(mesh, P(DEVICE_AXIS))
@@ -83,9 +83,7 @@ class OnPolicyRunner:
         # Seed / keys
         self.key = jax.random.PRNGKey(self.cfg.seed)
 
-        # Jitted reset and step functions
-        # Note: we always use sharding, even on a single device
-        # (less complicated code with no noticeable performance gap)
+        # Jitted + sharded reset and step functions
         self._jit_reset = jax.jit(
             jax.shard_map(
                 self.vec_env.reset,
@@ -120,7 +118,6 @@ class OnPolicyRunner:
         if isinstance(network, ActorCritic):
             assert network.action_dim == env.action_dim
 
-        # Initialize neural network parameters and TrainState
         self.key, init_key = jax.random.split(self.key)
         variables = network.init(init_key, obs_template.actor, obs_template.critic)
         self.train_state = TrainState.create(
@@ -129,7 +126,6 @@ class OnPolicyRunner:
             tx=ppo.make_optimizer(self.cfg),
         )
 
-        # Initialize observation normalizer
         self.normalizer = Normalizer.create(
             obs_template, enabled=self.cfg.obs_normalization
         )
