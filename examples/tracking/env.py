@@ -262,7 +262,7 @@ class TrackingEnv(Environment):
         self.linvel_adr = int(m.sensor(g1.LOCAL_LINVEL_SENSOR).adr[0])
         self.gyro_adr = int(m.sensor(g1.GYRO_SENSOR).adr[0])
 
-        self.motion = MotionLoader(cfg.motion_file, self.body_ids)
+        self.motion = MotionLoader(cfg.motion_file, m, self.body_ids)
         self.num_frames = self.motion.time_step_total
         self.sampler = AdaptiveSampler(
             num_frames=self.num_frames,
