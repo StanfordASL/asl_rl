@@ -395,7 +395,8 @@ def _collect_rollout(
 
     step_keys = jax.random.split(key, num_steps)
     carry = (env_state, obs)
-    return jax.lax.scan(_env_step, carry, step_keys)
+    (next_env_state, next_obs), rollout = jax.lax.scan(_env_step, carry, step_keys)
+    return (next_env_state, next_obs), rollout
 
 
 def _compute_metrics(

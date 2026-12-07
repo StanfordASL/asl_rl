@@ -243,8 +243,8 @@ def _sgd_update(
 ) -> tuple[TrainState, dict[str, jax.Array]]:
     """PPO epoch / minibatch SGD over a collected rollout.
 
-    Returns the updated train state and per-minibatch metrics, each of shape
-    (update_epochs, num_minibatches). Metrics are local to this device.
+    Returns the updated train state and per-minibatch metrics. Each metric has
+    shape (update_epochs, num_minibatches) and is local to this device.
     """
     batch = batch._replace(advantage=normalize_advantages(batch.advantage))
 
@@ -280,10 +280,14 @@ def _sgd_update(
             train_state = train_state.apply_gradients(grads=grads)
             return train_state, metrics
 
-        return jax.lax.scan(_update_minibatch, train_state, minibatches)
+        train_state, epoch_metrics = jax.lax.scan(
+            _update_minibatch, train_state, minibatches
+        )
+        return train_state, epoch_metrics  # metrics: (num_minibatches,)
 
     perm_keys = jax.random.split(key, cfg.update_epochs)
-    return jax.lax.scan(_update_epoch, train_state, perm_keys)
+    new_train_state, metrics = jax.lax.scan(_update_epoch, train_state, perm_keys)
+    return new_train_state, metrics  # metrics: (update_epochs, num_minibatches)
 
 
 def update(
