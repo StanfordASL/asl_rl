@@ -32,7 +32,14 @@ This `tracking` example can directly load these retargeted files from `frax`. No
 
 ## Training
 
+To train, run the following (Remember to replace the `--motion-file` path with the actual path to your motion)
+
 ```
-# Remember to replace this with the actual path to your frax folder
-python examples/tracking/train.py --motion-file path/to/frax/data/lafan1_frax/dance1_subject1.npz
+python examples/tracking/train.py --motion-file <YOUR_FRAX_DIRECTORY>/data/lafan1_frax/dance1_subject1.npz
+```
+
+You may also want to adjust the number of envs and GPUs you train with (if you have them available). For most of my work, I use `--num-envs 16384` and `--num-gpus 4`. These CLI args can be passed to the `train.py` call just as `--motion-file` was, i.e.
+
+```
+python examples/tracking/train.py --motion-file <YOUR_FRAX_DIRECTORY>/data/lafan1_frax/dance1_subject1.npz --num-envs <YOUR_NUM_ENVS> --num_gpus <YOUR_NUM_GPUS>
 ```
