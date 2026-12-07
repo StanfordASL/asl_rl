@@ -271,7 +271,6 @@ class OnPolicyRunner:
         num_devices = self.num_devices
 
         def update_step(runner_state: RunnerState, ctx):
-            train_state, normalizer = runner_state.train_state, runner_state.normalizer
             next_key, local_key = jax.random.split(runner_state.key)
             # Maintain randomness across devices even though the key is replicated
             local_key = jax.random.fold_in(local_key, jax.lax.axis_index(DEVICE_AXIS))
@@ -279,10 +278,10 @@ class OnPolicyRunner:
 
             # Collect rollout trajectory
             (next_env_state, next_obs), rollout = _collect_rollout(
-                train_state.apply_fn,
+                runner_state.train_state.apply_fn,
                 self.vec_env.step,
-                train_state.params,
-                normalizer,
+                runner_state.train_state.params,
+                runner_state.normalizer,
                 runner_state.env_state,
                 runner_state.obs,
                 rollout_key,
@@ -294,10 +293,12 @@ class OnPolicyRunner:
 
             # Calculate advantages & returns, bootstrapping from the final obs
             norm_next_obs = (
-                normalizer.normalize(next_obs) if self.obs_normalization else next_obs
+                runner_state.normalizer.normalize(next_obs)
+                if self.obs_normalization
+                else next_obs
             )
-            _, _, last_val = train_state.apply_fn(
-                {"params": train_state.params},
+            _, _, last_val = runner_state.train_state.apply_fn(
+                {"params": runner_state.train_state.params},
                 norm_next_obs.actor,
                 norm_next_obs.critic,
             )
@@ -313,7 +314,7 @@ class OnPolicyRunner:
 
             batch = Batch(
                 obs=(
-                    normalizer.normalize(rollout.obs)
+                    runner_state.normalizer.normalize(rollout.obs)
                     if self.obs_normalization
                     else rollout.obs
                 ),
@@ -326,7 +327,7 @@ class OnPolicyRunner:
                 target=targets,
             )
             new_train_state, update_metrics = ppo_update(
-                train_state, batch, update_key, self.cfg
+                runner_state.train_state, batch, update_key, self.cfg
             )
             all_metrics = _compute_metrics(
                 rollout,
@@ -341,9 +342,9 @@ class OnPolicyRunner:
                 flat_obs = jax.tree.map(
                     lambda x: x.reshape(-1, x.shape[-1]), rollout.obs
                 )
-                new_normalizer = normalizer.update(flat_obs)
+                new_normalizer = runner_state.normalizer.update(flat_obs)
             else:
-                new_normalizer = normalizer
+                new_normalizer = runner_state.normalizer
 
             next_runner_state = RunnerState(
                 train_state=new_train_state,
