@@ -94,8 +94,10 @@ class OnPolicyRunner:
         # Dimensions
         self.action_dim = env.action_dim
 
-        # Vectorized reset
-        self._reset = jax.jit(
+        # Jitted reset and step functions
+        # Note: we always use sharding, even on a single device
+        # (less complicated code with no noticeable performance gap)
+        self._jit_reset = jax.jit(
             jax.shard_map(
                 self.vec_env.reset,
                 mesh=self.mesh,
@@ -104,13 +106,24 @@ class OnPolicyRunner:
                 check_vma=False,  # TODO: Check if needed (MJX-Warp)
             )
         )
+        self._jit_update_step = jax.jit(
+            jax.shard_map(
+                self._update_step,
+                mesh=self.mesh,
+                in_specs=(RUNNER_STATE_PARTITION_SPECS, P()),
+                out_specs=(RUNNER_STATE_PARTITION_SPECS, P()),
+                check_vma=False,  # TODO: Check if needed (MJX-Warp)
+            ),
+            # Allow XLA to reuse the runner state buffers in place
+            donate_argnums=0,
+        )
 
         # Probe the observation structure with a dummy reset
         self.key, probe_key = jax.random.split(self.key)
         probe_keys = jax.device_put(
             jax.random.split(probe_key, self.num_envs), self.sharded
         )
-        batch_obs, _ = jax.eval_shape(self._reset, probe_keys, self.env_ctx)
+        batch_obs, _ = jax.eval_shape(self._jit_reset, probe_keys, self.env_ctx)
         obs_template = jax.tree.map(
             lambda x: jnp.zeros(x.shape[1:], x.dtype), batch_obs
         )
@@ -140,69 +153,51 @@ class OnPolicyRunner:
         self.obs_shapes = {k: tuple(v.shape) for k, v in obs_template._asdict().items()}
         self.current_learning_iteration = 0
 
-        self._update_step = self._build_update_step()
+    def _update_step(self, runner_state: RunnerState, ctx):
+        next_key, local_key = jax.random.split(runner_state.key)
+        # Maintain randomness across devices even though the key is replicated
+        local_key = jax.random.fold_in(local_key, jax.lax.axis_index(DEVICE_AXIS))
+        rollout_key, update_key = jax.random.split(local_key)
 
-    def _build_update_step(self):
-        def update_step(runner_state: RunnerState, ctx):
-            next_key, local_key = jax.random.split(runner_state.key)
-            # Maintain randomness across devices even though the key is replicated
-            local_key = jax.random.fold_in(local_key, jax.lax.axis_index(DEVICE_AXIS))
-            rollout_key, update_key = jax.random.split(local_key)
-
-            # Collect rollout trajectory
-            (next_env_state, next_obs), rollout = _collect_rollout(
-                self.vec_env.step,
-                runner_state.train_state,
-                runner_state.normalizer,
-                runner_state.env_state,
-                runner_state.obs,
-                rollout_key,
-                num_steps=self.num_steps,
-                num_envs=self.num_envs_per_device,
-                ctx=ctx,
-            )
-
-            # PPO update (advantages, then minibatch SGD) and normalizer update
-            new_train_state, new_normalizer, update_metrics = ppo.update(
-                runner_state.train_state,
-                runner_state.normalizer,
-                rollout,
-                next_obs,
-                update_key,
-                self.cfg,
-            )
-            all_metrics = _compute_metrics(rollout, update_metrics, self.num_devices)
-
-            next_runner_state = RunnerState(
-                train_state=new_train_state,
-                normalizer=new_normalizer,
-                env_state=next_env_state,
-                obs=next_obs,
-                key=next_key,
-            )
-            return next_runner_state, all_metrics
-
-        # Note: we always use sharding, even on a single device
-        # (less complicated code with no noticeable performance gap)
-        update_step_jit = jax.jit(
-            jax.shard_map(
-                update_step,
-                mesh=self.mesh,
-                in_specs=(RUNNER_STATE_PARTITION_SPECS, P()),
-                out_specs=(RUNNER_STATE_PARTITION_SPECS, P()),
-                check_vma=False,  # TODO: Check if needed (MJX-Warp)
-            ),
-            # Allow XLA to reuse the runner state buffers in place
-            donate_argnums=0,
+        # Collect rollout trajectory
+        (next_env_state, next_obs), rollout = _collect_rollout(
+            self.vec_env.step,
+            runner_state.train_state,
+            runner_state.normalizer,
+            runner_state.env_state,
+            runner_state.obs,
+            rollout_key,
+            num_steps=self.num_steps,
+            num_envs=self.num_envs_per_device,
+            ctx=ctx,
         )
-        return update_step_jit
+
+        # PPO update (advantages, then minibatch SGD) and normalizer update
+        new_train_state, new_normalizer, update_metrics = ppo.update(
+            runner_state.train_state,
+            runner_state.normalizer,
+            rollout,
+            next_obs,
+            update_key,
+            self.cfg,
+        )
+        all_metrics = _compute_metrics(rollout, update_metrics, self.num_devices)
+
+        next_runner_state = RunnerState(
+            train_state=new_train_state,
+            normalizer=new_normalizer,
+            env_state=next_env_state,
+            obs=next_obs,
+            key=next_key,
+        )
+        return next_runner_state, all_metrics
 
     def learn(self, num_learning_iterations: int) -> None:
         self.key, reset_key = jax.random.split(self.key)
         reset_keys = jax.device_put(
             jax.random.split(reset_key, self.num_envs), self.sharded
         )
-        obs, env_state = self._reset(reset_keys, self.env_ctx)
+        obs, env_state = self._jit_reset(reset_keys, self.env_ctx)
 
         if self.multi_device:
             print(
@@ -225,7 +220,9 @@ class OnPolicyRunner:
 
         print("Compiling training loop...")
         start_compile = time.time()
-        compiled_update = self._update_step.lower(runner_state, self.env_ctx).compile()
+        compiled_update = self._jit_update_step.lower(
+            runner_state, self.env_ctx
+        ).compile()
         compile_time = time.time() - start_compile
         print(f"Compilation finished in {compile_time:.2f} seconds.")
 
