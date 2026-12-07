@@ -71,8 +71,8 @@ class OnPolicyRunner:
                 f"{len(available_devices)} local device(s)"
             )
 
-        self.devices = available_devices[: self.cfg.num_devices]
-        self.mesh = Mesh(np.array(self.devices), (DEVICE_AXIS,))
+        devices = available_devices[: self.cfg.num_devices]
+        self.mesh = Mesh(np.array(devices), (DEVICE_AXIS,))
         self.sharded = NamedSharding(self.mesh, P(DEVICE_AXIS))
         self.replicated = NamedSharding(self.mesh, P())
 
