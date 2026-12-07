@@ -67,9 +67,12 @@ class PPOConfig:
         assert self.save_interval >= 0
         assert self.lr_min <= self.lr_max
         assert self.num_envs % self.num_devices == 0
-        num_envs_per_device = self.num_envs // self.num_devices
-        batch_size_per_device = self.num_steps_per_env * num_envs_per_device
+        batch_size_per_device = self.num_steps_per_env * self.num_envs_per_device
         assert batch_size_per_device % self.num_minibatches == 0
+
+    @property
+    def num_envs_per_device(self) -> int:
+        return self.num_envs // self.num_devices
 
     @classmethod
     def from_dict(cls, cfg: dict[str, Any]) -> "PPOConfig":

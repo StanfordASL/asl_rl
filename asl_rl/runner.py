@@ -64,21 +64,15 @@ class OnPolicyRunner:
         reset_env = AutoResetWrapper(log_env)
         self.vec_env = VecEnv(reset_env)
 
-        # Dimensions & parameters
-        self.num_envs = self.cfg.num_envs
-        self.num_steps = self.cfg.num_steps_per_env
-        self.num_devices = self.cfg.num_devices
-
         available_devices = jax.local_devices()
-        if self.num_devices > len(available_devices):
+        if self.cfg.num_devices > len(available_devices):
             raise ValueError(
-                f"Requested {self.num_devices} devices, but JAX only sees "
+                f"Requested {self.cfg.num_devices} devices, but JAX only sees "
                 f"{len(available_devices)} local device(s)"
             )
 
-        self.devices = available_devices[: self.num_devices]
-        self.multi_device = self.num_devices > 1
-        self.num_envs_per_device = self.num_envs // self.num_devices
+        self.devices = available_devices[: self.cfg.num_devices]
+        self.multi_device = self.cfg.num_devices > 1
         self.mesh = Mesh(np.array(self.devices), (DEVICE_AXIS,))
         self.sharded = NamedSharding(self.mesh, P(DEVICE_AXIS))
         self.replicated = NamedSharding(self.mesh, P())
@@ -88,11 +82,7 @@ class OnPolicyRunner:
         self.env_ctx = jax.device_put(env.context(), self.replicated)
 
         # Seed / keys
-        self.seed = self.cfg.seed
-        self.key = jax.random.PRNGKey(self.seed)
-
-        # Dimensions
-        self.action_dim = env.action_dim
+        self.key = jax.random.PRNGKey(self.cfg.seed)
 
         # Jitted reset and step functions
         # Note: we always use sharding, even on a single device
@@ -121,7 +111,7 @@ class OnPolicyRunner:
         # Probe the observation structure with a dummy reset
         self.key, probe_key = jax.random.split(self.key)
         probe_keys = jax.device_put(
-            jax.random.split(probe_key, self.num_envs), self.sharded
+            jax.random.split(probe_key, self.cfg.num_envs), self.sharded
         )
         batch_obs, _ = jax.eval_shape(self._jit_reset, probe_keys, self.env_ctx)
         obs_template = jax.tree.map(
@@ -167,8 +157,8 @@ class OnPolicyRunner:
             runner_state.env_state,
             runner_state.obs,
             rollout_key,
-            num_steps=self.num_steps,
-            num_envs=self.num_envs_per_device,
+            num_steps=self.cfg.num_steps_per_env,
+            num_envs=self.cfg.num_envs_per_device,
             ctx=ctx,
         )
 
@@ -181,7 +171,7 @@ class OnPolicyRunner:
             update_key,
             self.cfg,
         )
-        all_metrics = _compute_metrics(rollout, update_metrics, self.num_devices)
+        all_metrics = _compute_metrics(rollout, update_metrics, self.cfg.num_devices)
 
         next_runner_state = RunnerState(
             train_state=new_train_state,
@@ -195,14 +185,14 @@ class OnPolicyRunner:
     def learn(self, num_learning_iterations: int) -> None:
         self.key, reset_key = jax.random.split(self.key)
         reset_keys = jax.device_put(
-            jax.random.split(reset_key, self.num_envs), self.sharded
+            jax.random.split(reset_key, self.cfg.num_envs), self.sharded
         )
         obs, env_state = self._jit_reset(reset_keys, self.env_ctx)
 
         if self.multi_device:
             print(
-                f"Using {self.num_devices} devices "
-                f"({self.num_envs_per_device} envs per device)."
+                f"Using {self.cfg.num_devices} devices "
+                f"({self.cfg.num_envs_per_device} envs per device)."
             )
         self.key, training_key = jax.random.split(self.key)
 
@@ -249,7 +239,9 @@ class OnPolicyRunner:
                 host_metrics = jax.device_get(metrics)
                 # Note: measure timing after the device_get to avoid timing the dispatch
                 elapsed = time.time() - interval_start
-                fps = (self.num_steps * self.num_envs * iters_since_log) / elapsed
+                fps = (
+                    self.cfg.num_steps_per_env * self.cfg.num_envs * iters_since_log
+                ) / elapsed
                 self._log(iteration, host_metrics, fps)
                 iters_since_log = 0
                 interval_start = time.time()
