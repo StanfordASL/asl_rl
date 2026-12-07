@@ -12,7 +12,7 @@ import math_utils as mu
 import mujoco
 import numpy as np
 from adaptive_sampling import AdaptiveSampler
-from domain_randomization import DRParams, DomainRandomizer
+from domain_randomization import DomainRandomizer, DRParams
 from flax import struct
 from motion import MotionLoader
 from mujoco import mjx
