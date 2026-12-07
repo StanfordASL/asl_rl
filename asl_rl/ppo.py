@@ -194,12 +194,7 @@ def normalize_advantages(advantages: jax.Array) -> jax.Array:
 
 
 def make_optimizer(cfg: PPOConfig) -> optax.GradientTransformation:
-    """Adam with global gradient norm clipping.
-
-    Only the adaptive-KL schedule needs to change the learning rate during
-    training, so only it pays for the inject_hyperparams wrapper (which carries
-    the learning rate in the optimizer state, see get_lr / _set_lr).
-    """
+    """Adam with global gradient norm clipping and (optional) adaptive learning rate"""
     if cfg.schedule == "adaptive":
         return optax.inject_hyperparams(
             lambda learning_rate: optax.chain(
@@ -241,11 +236,6 @@ def _sgd_update(
     key: jax.Array,
     cfg: PPOConfig,
 ) -> tuple[TrainState, dict[str, jax.Array]]:
-    """PPO epoch / minibatch SGD over a collected rollout.
-
-    Returns the updated train state and per-minibatch metrics. Each metric has
-    shape (update_epochs, num_minibatches) and is local to this device.
-    """
     batch = batch._replace(advantage=normalize_advantages(batch.advantage))
 
     # Flatten (num_steps, num_envs, *) into a single batch axis
@@ -298,15 +288,6 @@ def update(
     key: jax.Array,
     cfg: PPOConfig,
 ) -> tuple[TrainState, Normalizer, dict[str, jax.Array]]:
-    """One PPO update from a rollout: GAE advantages, then epochs of minibatch SGD
-
-    `next_obs` is the observation after the last rollout step, used to bootstrap
-    the value of unfinished episodes. Returns the updated train state and
-    normalizer, and scalar metrics for this iteration (local to this device).
-
-    Must run inside a shard_map over DEVICE_AXIS: advantage normalization,
-    gradient averaging and the normalizer update all reduce across devices.
-    """
     norm_next_obs = normalizer.normalize(next_obs)
     _, _, last_val = train_state.apply_fn(
         {"params": train_state.params}, norm_next_obs.actor, norm_next_obs.critic
@@ -331,7 +312,5 @@ def update(
     metrics = {k: jnp.mean(v) for k, v in minibatch_metrics.items()}
     metrics["learning_rate"] = get_lr(new_train_state, cfg)
 
-    # Update the normalizer only after the batch is built: the SGD batch must be
-    # normalized with the same stats the rollout policy saw (in act)
     new_normalizer = normalizer.update(rollout.obs)
     return new_train_state, new_normalizer, metrics
