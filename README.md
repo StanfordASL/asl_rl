@@ -81,18 +81,19 @@ Check out [examples/tracking/README.md](examples/tracking/README.md) for more in
 
 A reasonable question is, if both `asl-rl` and `mjlab` have a MuJoCo Warp interface, why would I ever use `asl-rl`?
 
-Setting aside any opinions on JAX vs Torch, and manager-based APIs, here's a comparison of steps/second on the same humanoid whole-body tracking example, with the same versions of MuJoCo Warp, and the same xml. Roughly, `asl-rl` is 2x faster:
+Setting aside any opinions on JAX vs Torch, and manager-based APIs, here's a comparison of steps/second on the same humanoid whole-body tracking example, with the same versions of MuJoCo Warp, and the same xml. Roughly, `asl-rl` is 2-3x faster:
 
 1 GPU (L40S)
 
 - `mjlab`: 112k steps/second
-- `asl-rl`: 227k steps/second
+- `asl-rl`: 295k steps/second
 
 4 GPUs (L40S)
 
 - `mjlab`: 420k steps/second
-- `asl-rl`: 880k steps/second
+- `asl-rl`: 1.1M steps/second
 
+Exact timing comparisons will be GPU-dependent, and env-dependent. If your MuJoCo envs become more complex, the physics will dominate more, and numbers will be closer between `mjlab` and `asl-rl`.
 
 ## Acknowledgment
 
