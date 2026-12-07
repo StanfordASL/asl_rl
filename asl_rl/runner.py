@@ -72,9 +72,9 @@ class OnPolicyRunner:
             )
 
         devices = available_devices[: self.cfg.num_devices]
-        self.mesh = Mesh(np.array(devices), (DEVICE_AXIS,))
-        self.sharded = NamedSharding(self.mesh, P(DEVICE_AXIS))
-        self.replicated = NamedSharding(self.mesh, P())
+        mesh = Mesh(np.array(devices), (DEVICE_AXIS,))
+        self.sharded = NamedSharding(mesh, P(DEVICE_AXIS))
+        self.replicated = NamedSharding(mesh, P())
 
         # Handle replications
         replicate_attrs(env, self.replicated)
@@ -89,7 +89,7 @@ class OnPolicyRunner:
         self._jit_reset = jax.jit(
             jax.shard_map(
                 self.vec_env.reset,
-                mesh=self.mesh,
+                mesh=mesh,
                 in_specs=(P(DEVICE_AXIS), P()),
                 out_specs=P(DEVICE_AXIS),
                 check_vma=False,  # TODO: Check if needed (MJX-Warp)
@@ -98,7 +98,7 @@ class OnPolicyRunner:
         self._jit_update_step = jax.jit(
             jax.shard_map(
                 self._update_step,
-                mesh=self.mesh,
+                mesh=mesh,
                 in_specs=(RUNNER_STATE_PARTITION_SPECS, P()),
                 out_specs=(RUNNER_STATE_PARTITION_SPECS, P()),
                 check_vma=False,  # TODO: Check if needed (MJX-Warp)
