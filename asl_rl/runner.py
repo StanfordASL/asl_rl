@@ -123,16 +123,13 @@ class OnPolicyRunner:
             assert network.action_dim == env.action_dim
         self.network_spec = network.to_dict() if type(network) is ActorCritic else None
 
-        self.optimizer = ppo.make_optimizer(self.cfg)
-
         # Initialize neural network parameters and TrainState
         self.key, init_key = jax.random.split(self.key)
         variables = self.network.init(init_key, obs_template.actor, obs_template.critic)
-        self.params = variables["params"]
         self.train_state = TrainState.create(
             apply_fn=self.network.apply,
-            params=self.params,
-            tx=self.optimizer,
+            params=variables["params"],
+            tx=ppo.make_optimizer(self.cfg),
         )
 
         # Initialize observation normalizer
