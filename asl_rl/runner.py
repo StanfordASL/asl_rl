@@ -71,13 +71,12 @@ def _collect_rollout(
     apply_fn: Callable,  # ({"params": p}, actor_obs, critic_obs) -> (mean, std, value)
     step_fn: Any,  # vec_env.step
     params: Any,
-    normalizer: Any,
+    normalizer: Normalizer,
     env_state: Any,
     last_obs: Any,
     key: jax.Array,
     num_steps: int,
     num_envs: int,
-    obs_normalization: bool,
     ctx: Any,
 ) -> tuple[tuple[Any, Any], Transition]:
     """Roll out `num_steps` transitions across the vectorized envs via scan."""
@@ -85,7 +84,7 @@ def _collect_rollout(
     def _env_step(carry, step_key):
         env_state, last_obs = carry
 
-        norm_obs = normalizer.normalize(last_obs) if obs_normalization else last_obs
+        norm_obs = normalizer.normalize(last_obs)
 
         # Query policy distribution and sample actions
         action_key, env_key = jax.random.split(step_key)
@@ -193,7 +192,6 @@ class OnPolicyRunner:
         # Dimensions & parameters
         self.num_envs = self.cfg.num_envs
         self.num_steps = self.cfg.num_steps_per_env
-        self.obs_normalization = self.cfg.obs_normalization
         self.num_devices = self.cfg.num_devices
 
         available_devices = jax.local_devices()
@@ -259,8 +257,10 @@ class OnPolicyRunner:
             tx=self.optimizer,
         )
 
-        # Initialize observation normalizer (one running mean/var per obs leaf)
-        self.normalizer = Normalizer.create(obs_template)
+        # Initialize observation normalizer
+        self.normalizer = Normalizer.create(
+            obs_template, enabled=self.cfg.obs_normalization
+        )
         # Saved with checkpoints so inference can build inputs for any network
         self.obs_shapes = {k: tuple(v.shape) for k, v in obs_template._asdict().items()}
         self.current_learning_iteration = 0
@@ -287,16 +287,11 @@ class OnPolicyRunner:
                 rollout_key,
                 num_steps=self.num_steps,
                 num_envs=self.num_envs_per_device,
-                obs_normalization=self.obs_normalization,
                 ctx=ctx,
             )
 
             # Calculate advantages & returns, bootstrapping from the final obs
-            norm_next_obs = (
-                runner_state.normalizer.normalize(next_obs)
-                if self.obs_normalization
-                else next_obs
-            )
+            norm_next_obs = runner_state.normalizer.normalize(next_obs)
             _, _, last_val = runner_state.train_state.apply_fn(
                 {"params": runner_state.train_state.params},
                 norm_next_obs.actor,
@@ -313,11 +308,7 @@ class OnPolicyRunner:
             )
 
             batch = Batch(
-                obs=(
-                    runner_state.normalizer.normalize(rollout.obs)
-                    if self.obs_normalization
-                    else rollout.obs
-                ),
+                obs=runner_state.normalizer.normalize(rollout.obs),
                 action=rollout.action,
                 log_prob=rollout.log_prob,
                 mean=rollout.mean,
@@ -336,15 +327,8 @@ class OnPolicyRunner:
                 num_devices=num_devices,
             )
 
-            # Update normalizer stats for the next iteration (one running
-            # mean/var per observation leaf).
-            if self.obs_normalization:
-                flat_obs = jax.tree.map(
-                    lambda x: x.reshape(-1, x.shape[-1]), rollout.obs
-                )
-                new_normalizer = runner_state.normalizer.update(flat_obs)
-            else:
-                new_normalizer = runner_state.normalizer
+            # Update normalizer stats for the next iteration
+            new_normalizer = runner_state.normalizer.update(rollout.obs)
 
             next_runner_state = RunnerState(
                 train_state=new_train_state,

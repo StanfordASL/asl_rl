@@ -27,7 +27,7 @@ def export_to_onnx(
 
     nodes, initializers = [], []
     current = input_name
-    if normalizer is not None:
+    if normalizer is not None and normalizer.enabled:
         norm_nodes, norm_inits, current = _normalization_nodes(normalizer, input_name)
         nodes += norm_nodes
         initializers += norm_inits

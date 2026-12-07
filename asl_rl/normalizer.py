@@ -11,21 +11,31 @@ NORMALIZATION_EPS = 1e-8
 
 @struct.dataclass
 class Normalizer:
-    """Running mean / variance of observations (one per obs pytree leaf)"""
+    """Running mean / variance of observations (one per obs pytree leaf)
+
+    When disabled, normalize() is the identity and update() is a no-op
+    """
 
     mean: Any  # pytree
     var: Any  # pytree
     count: jax.Array
+    enabled: bool = struct.field(pytree_node=False, default=True)
 
     @classmethod
-    def create(cls, obs_sample) -> "Normalizer":
+    def create(cls, obs_sample, enabled: bool = True) -> "Normalizer":
         return cls(
             mean=jax.tree.map(lambda x: jnp.zeros(x.shape[-1]), obs_sample),
             var=jax.tree.map(lambda x: jnp.ones(x.shape[-1]), obs_sample),
             count=jnp.array(1e-4),  # small nonzero prior on init
+            enabled=enabled,
         )
 
     def update(self, obs) -> "Normalizer":
+        """Update the running stats with a batch of obs of shape (..., obs_dim)"""
+        if not self.enabled:
+            return self
+        # Flatten all leading (e.g. time / env) dims into one batch dim
+        obs = jax.tree.map(lambda x: x.reshape(-1, x.shape[-1]), obs)
         local_count = jax.tree.leaves(obs)[0].shape[0]
         batch_count = jax.lax.psum(local_count, DEVICE_AXIS)
         tot_count = self.count + batch_count
@@ -58,6 +68,8 @@ class Normalizer:
         return self.replace(mean=new_mean, var=new_var, count=tot_count)
 
     def normalize(self, obs, eps: float = NORMALIZATION_EPS):
+        if not self.enabled:
+            return obs
         return jax.tree.map(
             lambda m, v, x: (x - m) / jnp.sqrt(v + eps), self.mean, self.var, obs
         )

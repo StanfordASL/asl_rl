@@ -51,14 +51,13 @@ def load_policy(
         mean=jnp.asarray(save["normalizer"]["mean"]["actor"]),
         var=jnp.asarray(save["normalizer"]["var"]["actor"]),
         count=jnp.asarray(save["normalizer"]["count"]),
+        enabled=cfg["obs_normalization"],
     )
-    normalize = cfg["obs_normalization"]
     obs_dim = int(save["obs_shapes"]["actor"][-1])
     critic_dummy = jnp.zeros(save["obs_shapes"]["critic"])
 
     def policy(obs: jax.Array) -> jax.Array:
-        if normalize:
-            obs = normalizer.normalize(obs)
+        obs = normalizer.normalize(obs)
         mean, _, _ = network.apply({"params": params}, obs, critic_dummy)
         return mean
 
