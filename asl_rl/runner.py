@@ -72,7 +72,6 @@ class OnPolicyRunner:
             )
 
         self.devices = available_devices[: self.cfg.num_devices]
-        self.multi_device = self.cfg.num_devices > 1
         self.mesh = Mesh(np.array(self.devices), (DEVICE_AXIS,))
         self.sharded = NamedSharding(self.mesh, P(DEVICE_AXIS))
         self.replicated = NamedSharding(self.mesh, P())
@@ -186,11 +185,10 @@ class OnPolicyRunner:
         )
         obs, env_state = self._jit_reset(reset_keys, self.env_ctx)
 
-        if self.multi_device:
-            print(
-                f"Using {self.cfg.num_devices} devices "
-                f"({self.cfg.num_envs_per_device} envs per device)."
-            )
+        print(
+            f"Using {self.cfg.num_devices} device(s) "
+            f"({self.cfg.num_envs_per_device} envs per device)."
+        )
         self.key, training_key = jax.random.split(self.key)
 
         # Replicate params / optimizer / normalizer state / key across the mesh.
