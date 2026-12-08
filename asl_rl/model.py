@@ -29,7 +29,7 @@ class ActorCritic(nn.Module):
 
     @nn.compact
     def __call__(
-        self, actor_obs: jax.Array, critic_obs: jax.Array = None
+        self, actor_obs: jax.Array, critic_obs: jax.Array | None = None
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         # Returns (action_mean, action_std, value): a diagonal Gaussian policy
         # with mean and std of shape (..., action_dim), and value of shape (...)
