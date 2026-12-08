@@ -160,18 +160,16 @@ class AutoResetWrapper:
 class VecEnv:
     def __init__(self, env: Environment):
         self._env = env
-        self.reset_fn = jax.vmap(self._env.reset, in_axes=(0, None), axis_name=ENV_AXIS)
-        self.step_fn = jax.vmap(
-            self._env.step, in_axes=(0, 0, 0, None), axis_name=ENV_AXIS
-        )
 
     def reset(self, keys: jax.Array, ctx=None) -> tuple[Observation, State]:
-        return self.reset_fn(keys, ctx)
+        reset_fn = jax.vmap(self._env.reset, in_axes=(0, None), axis_name=ENV_AXIS)
+        return reset_fn(keys, ctx)
 
     def step(
         self, keys: jax.Array, state: State, action: jax.Array, ctx=None
     ) -> tuple[Observation, State, jax.Array, jax.Array, jax.Array, dict[str, Any]]:
-        return self.step_fn(keys, state, action, ctx)
+        step_fn = jax.vmap(self._env.step, in_axes=(0, 0, 0, None), axis_name=ENV_AXIS)
+        return step_fn(keys, state, action, ctx)
 
     @property
     def action_dim(self) -> int:
