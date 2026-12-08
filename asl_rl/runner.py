@@ -16,16 +16,26 @@ from asl_rl import ppo
 from asl_rl.config import PPOConfig
 from asl_rl.env import (
     DEVICE_AXIS,
-    LOG_INFO_KEYS,
     AutoResetWrapper,
     Environment,
-    LogWrapper,
     Observation,
-    VecEnv,
+    vectorize_env_fns,
 )
 from asl_rl.model import ActorCritic
 from asl_rl.normalizer import Normalizer
 from asl_rl.utils import replicate_attrs
+
+
+class EpisodeStats(NamedTuple):
+    episode_return: jax.Array
+    episode_length: jax.Array
+
+    @classmethod
+    def initialize(cls, num_envs: int) -> "EpisodeStats":
+        return cls(
+            episode_return=jnp.zeros(num_envs, jnp.float32),
+            episode_length=jnp.zeros(num_envs, jnp.int32),
+        )
 
 
 class RunnerState(NamedTuple):
@@ -33,6 +43,7 @@ class RunnerState(NamedTuple):
     normalizer: Normalizer
     env_state: Any
     obs: Observation
+    episode_stats: EpisodeStats
     key: jax.Array
 
 
@@ -41,6 +52,7 @@ RUNNER_STATE_PARTITION_SPECS = RunnerState(
     normalizer=P(),
     env_state=P(DEVICE_AXIS),
     obs=P(DEVICE_AXIS),
+    episode_stats=P(DEVICE_AXIS),
     key=P(),
 )
 
@@ -58,10 +70,8 @@ class OnPolicyRunner:
         self.log_dir = str(log_dir)
         self.logger = logger
 
-        # Set up environment wrappers
-        log_env = LogWrapper(env)
-        reset_env = AutoResetWrapper(log_env)
-        self.vec_env = VecEnv(reset_env)
+        # Vmapped + autoresetting env methods
+        self._vec_reset, self._vec_step = vectorize_env_fns(AutoResetWrapper(env))
 
         # Set up sharding (even applies for a single device)
         available_devices = jax.local_devices()
@@ -85,7 +95,7 @@ class OnPolicyRunner:
         # Jitted + sharded reset and step functions
         self._jit_reset = jax.jit(
             jax.shard_map(
-                self.vec_env.reset,
+                self._vec_reset,
                 mesh=mesh,
                 in_specs=(P(DEVICE_AXIS), P()),
                 out_specs=P(DEVICE_AXIS),
@@ -148,16 +158,19 @@ class OnPolicyRunner:
         rollout_key, update_key = jax.random.split(local_key)
 
         # Collect rollout trajectory
-        (next_env_state, next_obs), rollout = _collect_rollout(
-            self.vec_env.step,
-            runner_state.train_state,
-            runner_state.normalizer,
-            runner_state.env_state,
-            runner_state.obs,
-            rollout_key,
-            num_steps=self.cfg.num_steps_per_env,
-            num_envs=self.cfg.num_envs_per_device,
-            ctx=ctx,
+        (next_env_state, next_obs, next_episode_stats), rollout, cumulative_stats = (
+            _collect_rollout(
+                self._vec_step,
+                runner_state.train_state,
+                runner_state.normalizer,
+                runner_state.env_state,
+                runner_state.obs,
+                runner_state.episode_stats,
+                rollout_key,
+                num_steps=self.cfg.num_steps_per_env,
+                num_envs=self.cfg.num_envs_per_device,
+                ctx=ctx,
+            )
         )
 
         # PPO update (advantages, then minibatch SGD) and normalizer update
@@ -169,13 +182,16 @@ class OnPolicyRunner:
             update_key,
             self.cfg,
         )
-        all_metrics = _compute_metrics(rollout, update_metrics, self.cfg.num_devices)
+        all_metrics = _compute_metrics(
+            rollout, cumulative_stats, update_metrics, self.cfg.num_devices
+        )
 
         next_runner_state = RunnerState(
             train_state=new_train_state,
             normalizer=new_normalizer,
             env_state=next_env_state,
             obs=next_obs,
+            episode_stats=next_episode_stats,
             key=next_key,
         )
         return next_runner_state, all_metrics
@@ -186,6 +202,9 @@ class OnPolicyRunner:
             jax.random.split(reset_key, self.cfg.num_envs), self.sharded
         )
         obs, env_state = self._jit_reset(reset_keys, self.env_ctx)
+        episode_stats = jax.device_put(
+            EpisodeStats.initialize(self.cfg.num_envs), self.sharded
+        )
 
         print(
             f"Using {self.cfg.num_devices} device(s) "
@@ -202,6 +221,7 @@ class OnPolicyRunner:
             normalizer=jax.device_put(normalizer, self.replicated),
             env_state=env_state,
             obs=obs,
+            episode_stats=episode_stats,
             key=jax.device_put(training_key, self.replicated),
         )
 
@@ -322,20 +342,20 @@ class OnPolicyRunner:
 
 
 def _collect_rollout(
-    step_fn: Any,  # vec_env.step
+    step_fn: Any,  # vectorized, auto-resetting env step
     train_state: TrainState,
     normalizer: Normalizer,
     env_state: Any,
     obs: Observation,
+    episode_stats: EpisodeStats,
     key: jax.Array,
     num_steps: int,
     num_envs: int,
     ctx: Any,
-) -> tuple[tuple[Any, Any], ppo.Transition]:
-    """Roll out `num_steps` transitions across the vectorized envs via scan."""
+) -> tuple[tuple[Any, Observation, EpisodeStats], ppo.Transition, EpisodeStats]:
 
     def _env_step(carry, step_key):
-        env_state, obs = carry
+        env_state, obs, episode_stats = carry
 
         # Sample actions from the current policy
         action_key, env_key = jax.random.split(step_key)
@@ -347,6 +367,16 @@ def _collect_rollout(
             keys_step, env_state, policy_output.action, ctx
         )
 
+        # Running stats for the episode, and zero out envs that reset
+        stats = EpisodeStats(
+            episode_return=episode_stats.episode_return + reward,
+            episode_length=episode_stats.episode_length + 1,
+        )
+        done = jnp.logical_or(terminated, truncated)
+        next_episode_stats = jax.tree.map(
+            lambda x: jnp.where(done, jnp.zeros_like(x), x), stats
+        )
+
         transition = ppo.Transition(
             policy_output=policy_output,
             reward=reward,
@@ -355,22 +385,25 @@ def _collect_rollout(
             obs=obs,
             info=info,
         )
-        return (next_env_state, next_obs), transition
+        return (next_env_state, next_obs, next_episode_stats), (transition, stats)
 
     step_keys = jax.random.split(key, num_steps)
-    carry = (env_state, obs)
-    (next_env_state, next_obs), rollout = jax.lax.scan(_env_step, carry, step_keys)
-    return (next_env_state, next_obs), rollout
+    carry = (env_state, obs, episode_stats)
+    final_carry, (rollout, cumulative_stats) = jax.lax.scan(_env_step, carry, step_keys)
+    return final_carry, rollout, cumulative_stats
 
 
 def _compute_metrics(
-    rollout: ppo.Transition, update_metrics: dict[str, jax.Array], num_devices: int
+    rollout: ppo.Transition,
+    cumulative_stats: EpisodeStats,
+    update_metrics: dict[str, jax.Array],
+    num_devices: int,
 ) -> dict[str, jax.Array]:
     """Training metrics for one iteration, reduced across devices."""
     # Extract completed episode statistics
-    completed_mask = rollout.info["episode_done"]
-    completed_returns = rollout.info["episode_return"]
-    completed_lengths = rollout.info["episode_length"]
+    completed_mask = jnp.logical_or(rollout.terminated, rollout.truncated)
+    completed_returns = cumulative_stats.episode_return
+    completed_lengths = cumulative_stats.episode_length
 
     # Core metrics: Note: some are summed over devices, others are averaged
     # scale handles the cross-device averaging, assuming psum is next
@@ -386,21 +419,17 @@ def _compute_metrics(
         "action_std": jnp.mean(rollout.policy_output.std) * scale,
     }
     # Handle custom metrics defined in the env for that task
-    custom_metrics = {
-        k: jnp.mean(rollout.info[k]) * scale
-        for k in rollout.info
-        if k not in LOG_INFO_KEYS
-    }
+    custom_metrics = {k: jnp.mean(v) * scale for k, v in rollout.info.items()}
     # Handle metrics reduction across devices
     metrics = core_metrics | custom_metrics
     metric_vec = jnp.stack(list(metrics.values()))
     metric_vec = jax.lax.psum(metric_vec, DEVICE_AXIS)
     metrics = dict(zip(metrics.keys(), metric_vec))
     # Add other metrics that are not reduced over devices
-    episodes = jnp.maximum(metrics["num_completed_episodes"], 1.0)
+    num_episodes = jnp.maximum(metrics["num_completed_episodes"], 1.0)
     other_metrics = {
-        "mean_episode_return": metrics["episode_return_sum"] / episodes,
-        "mean_episode_length": metrics["episode_length_sum"] / episodes,
+        "mean_episode_return": metrics["episode_return_sum"] / num_episodes,
+        "mean_episode_length": metrics["episode_length_sum"] / num_episodes,
     }
     # Pop any metrics that don't need to be logged, but still needed reduction
     metrics.pop("episode_return_sum")

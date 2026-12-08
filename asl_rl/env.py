@@ -1,8 +1,8 @@
+from collections.abc import Callable
 from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
-from flax import struct
 
 from asl_rl.utils import tree_to_float32
 
@@ -54,71 +54,14 @@ class Environment:
         raise NotImplementedError
 
 
-# Info keys written by LogWrapper; envs must not use them
-LOG_INFO_KEYS = frozenset({"episode_done", "episode_return", "episode_length"})
-
-
-@struct.dataclass
-class LogWrapperState:
-    env_state: Any
-    episode_return: float
-    episode_length: int
-
-
-class LogWrapper:
-    # Tracks per-episode return and length
-    # Note: in the runner, we assume this sits inside the AutoResetWrapper
-    def __init__(self, env: Environment):
-        self._env = env
-
-    def reset(self, key: jax.Array, ctx=None) -> tuple[Observation, LogWrapperState]:
-        obs, env_state = self._env.reset(key, ctx)
-        return tree_to_float32(obs), LogWrapperState(env_state, jnp.float32(0.0), 0)
-
-    def reset_from(
-        self, key: jax.Array, state: LogWrapperState, ctx=None
-    ) -> tuple[Observation, LogWrapperState]:
-        obs, env_state = self._env.reset_from(key, state.env_state, ctx)
-        return tree_to_float32(obs), LogWrapperState(env_state, jnp.float32(0.0), 0)
-
-    def step(
-        self, key: jax.Array, state: LogWrapperState, action: jax.Array, ctx=None
-    ) -> tuple[Observation, LogWrapperState, float, bool, bool, dict[str, Any]]:
-        obs, env_state, reward, terminated, truncated, info = self._env.step(
-            key, state.env_state, action, ctx
-        )
-        obs = tree_to_float32(obs)
-        reward = tree_to_float32(reward)
-
-        next_state = LogWrapperState(
-            env_state=env_state,
-            episode_return=state.episode_return + reward,
-            episode_length=state.episode_length + 1,
-        )
-
-        overlap = info.keys() & LOG_INFO_KEYS
-        if overlap:
-            raise ValueError(f"Env info keys {overlap} are reserved by LogWrapper")
-
-        # Return/length are only meaningful when done; the runner masks the rest
-        info = info.copy()
-        info["episode_done"] = jnp.logical_or(terminated, truncated)
-        info["episode_return"] = next_state.episode_return
-        info["episode_length"] = next_state.episode_length
-
-        return obs, next_state, reward, terminated, truncated, info
-
-    @property
-    def action_dim(self) -> int:
-        return self._env.action_dim
-
-
 def _has_where(x: Any) -> bool:
     # Pytree nodes that know how to merge themselves, e.g. mjx.Data.where
     return hasattr(x, "where")
 
 
-class AutoResetWrapper:
+class AutoResetWrapper(Environment):
+    # Starts a new episode (via reset_from) whenever one ends. Note that the final
+    # obs of each episode is replaced by the first obs of the next one
     def __init__(self, env: Environment):
         self._env = env
 
@@ -152,25 +95,31 @@ class AutoResetWrapper:
 
         return final_obs, final_state, reward, terminated, truncated, info
 
+    def context(self):
+        return self._env.context()
+
     @property
     def action_dim(self) -> int:
         return self._env.action_dim
 
 
-class VecEnv:
-    def __init__(self, env: Environment):
-        self._env = env
+def vectorize_env_fns(env: Environment) -> tuple[Callable, Callable]:
+    # Vmap reset and step along the env axis. ctx is shared (not vmapped)
+    reset_vmap = jax.vmap(env.reset, in_axes=(0, None), axis_name=ENV_AXIS)
+    step_vmap = jax.vmap(env.step, in_axes=(0, 0, 0, None), axis_name=ENV_AXIS)
 
-    def reset(self, keys: jax.Array, ctx=None) -> tuple[Observation, State]:
-        reset_fn = jax.vmap(self._env.reset, in_axes=(0, None), axis_name=ENV_AXIS)
-        return reset_fn(keys, ctx)
+    # Cast obs and rewards to float32 for the learner
+    def reset_fn(keys: jax.Array, ctx=None) -> tuple[Observation, State]:
+        obs, state = reset_vmap(keys, ctx)
+        return tree_to_float32(obs), state
 
-    def step(
-        self, keys: jax.Array, state: State, action: jax.Array, ctx=None
+    def step_fn(
+        keys: jax.Array, state: State, action: jax.Array, ctx=None
     ) -> tuple[Observation, State, jax.Array, jax.Array, jax.Array, dict[str, Any]]:
-        step_fn = jax.vmap(self._env.step, in_axes=(0, 0, 0, None), axis_name=ENV_AXIS)
-        return step_fn(keys, state, action, ctx)
+        obs, state, reward, terminated, truncated, info = step_vmap(
+            keys, state, action, ctx
+        )
+        obs, reward = tree_to_float32((obs, reward))
+        return obs, state, reward, terminated, truncated, info
 
-    @property
-    def action_dim(self) -> int:
-        return self._env.action_dim
+    return reset_fn, step_fn
