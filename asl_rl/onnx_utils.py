@@ -75,12 +75,12 @@ def export_to_onnx(
         initializer=initializers,
     )
     opsets = [helper.make_opsetid("", OPSET)]
-    model = helper.make_model(
+    onnx_model = helper.make_model(
         graph, opset_imports=opsets, ir_version=helper.find_min_ir_version_for(opsets)
     )
-    onnx.checker.check_model(model)
-    onnx.save(model, path)
-    return model
+    onnx.checker.check_model(onnx_model)
+    onnx.save(onnx_model, path)
+    return onnx_model
 
 
 def _normalization_nodes(
