@@ -195,17 +195,17 @@ def normalize_advantages(advantages: jax.Array) -> jax.Array:
 
 def make_optimizer(cfg: PPOConfig) -> optax.GradientTransformation:
     """Adam with global gradient norm clipping and (optional) adaptive learning rate"""
+
+    def make_tx(learning_rate):
+        return optax.chain(
+            optax.clip_by_global_norm(cfg.max_grad_norm),
+            optax.adam(learning_rate, eps=1e-5),
+        )
+
     if cfg.schedule == "adaptive":
-        return optax.inject_hyperparams(
-            lambda learning_rate: optax.chain(
-                optax.clip_by_global_norm(cfg.max_grad_norm),
-                optax.adam(learning_rate, eps=1e-5),
-            )
-        )(learning_rate=cfg.learning_rate)
-    return optax.chain(
-        optax.clip_by_global_norm(cfg.max_grad_norm),
-        optax.adam(cfg.learning_rate, eps=1e-5),
-    )
+        # Expose the learning rate in opt_state.hyperparams so it can be updated
+        return optax.inject_hyperparams(make_tx)(learning_rate=cfg.learning_rate)
+    return make_tx(cfg.learning_rate)
 
 
 def get_lr(train_state: TrainState, cfg: PPOConfig) -> jax.Array:
