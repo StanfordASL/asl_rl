@@ -54,7 +54,6 @@ class OnPolicyRunner:
         log_dir: str | os.PathLike,
         logger: Any = None,  # anything with log(data, step) and save(path)
     ):
-        self.env = env
         self.cfg = cfg
         self.log_dir = str(log_dir)
         self.logger = logger
