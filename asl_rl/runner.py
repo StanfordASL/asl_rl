@@ -182,9 +182,7 @@ class OnPolicyRunner:
             update_key,
             self.cfg,
         )
-        all_metrics = _compute_metrics(
-            rollout, cumulative_stats, update_metrics, self.cfg.num_devices
-        )
+        all_metrics = _compute_metrics(rollout, cumulative_stats, update_metrics)
 
         next_runner_state = RunnerState(
             train_state=new_train_state,
@@ -397,45 +395,30 @@ def _compute_metrics(
     rollout: ppo.Transition,
     cumulative_stats: EpisodeStats,
     update_metrics: dict[str, jax.Array],
-    num_devices: int,
 ) -> dict[str, jax.Array]:
-    """Training metrics for one iteration, reduced across devices."""
-    # Extract completed episode statistics
-    completed_mask = jnp.logical_or(rollout.terminated, rollout.truncated)
-    completed_returns = cumulative_stats.episode_return
-    completed_lengths = cumulative_stats.episode_length
-
-    # Core metrics: Note: some are summed over devices, others are averaged
-    # scale handles the cross-device averaging, assuming psum is next
-    scale = 1.0 / num_devices
-    core_metrics = {
-        # summed over devices
-        "num_completed_episodes": jnp.sum(completed_mask),
-        "episode_return_sum": jnp.sum(completed_returns * completed_mask),
-        "episode_length_sum": jnp.sum(completed_lengths * completed_mask),
-        # averaged over devices
-        **{k: v * scale for k, v in update_metrics.items()},
-        "rewards_mean": jnp.mean(rollout.reward) * scale,
-        "action_std": jnp.mean(rollout.policy_output.std) * scale,
+    """Training metrics for one iteration, averaged across devices."""
+    done = jnp.logical_or(rollout.terminated, rollout.truncated)
+    metrics = {
+        "num_completed_episodes": jnp.sum(done),
+        "episode_return_sum": jnp.sum(cumulative_stats.episode_return, where=done),
+        "episode_length_sum": jnp.sum(cumulative_stats.episode_length, where=done),
+        "rewards_mean": jnp.mean(rollout.reward),
+        "action_std": jnp.mean(rollout.policy_output.std),
+        **update_metrics,
     }
-    # Handle custom metrics defined in the env for that task
-    custom_metrics = {k: jnp.mean(v) * scale for k, v in rollout.info.items()}
-    # Handle metrics reduction across devices
-    metrics = core_metrics | custom_metrics
-    metric_vec = jnp.stack(list(metrics.values()))
-    metric_vec = jax.lax.psum(metric_vec, DEVICE_AXIS)
-    metrics = dict(zip(metrics.keys(), metric_vec))
-    # Add other metrics that are not reduced over devices
-    num_episodes = jnp.maximum(metrics["num_completed_episodes"], 1.0)
-    other_metrics = {
-        "mean_episode_return": metrics["episode_return_sum"] / num_episodes,
-        "mean_episode_length": metrics["episode_length_sum"] / num_episodes,
-    }
-    # Pop any metrics that don't need to be logged, but still needed reduction
-    metrics.pop("episode_return_sum")
-    metrics.pop("episode_length_sum")
-    # Check for name collisions with custom metrics
-    overlap = custom_metrics.keys() & (core_metrics.keys() | other_metrics.keys())
+    overlap = metrics.keys() & rollout.info.keys()
     if overlap:
         raise ValueError(f"Env info keys {overlap} conflict with built-in metrics")
-    return metrics | other_metrics
+    metrics |= {k: jnp.mean(v) for k, v in rollout.info.items()}
+
+    # One all-reduce for every metric (with shared float32 dtype)
+    metrics = {k: v.astype(jnp.float32) for k, v in metrics.items()}
+    metrics = jax.lax.pmean(metrics, DEVICE_AXIS)
+
+    # Avoid division by 0 when there are no completed episodes
+    num_episodes = jnp.maximum(metrics["num_completed_episodes"], 1e-6)
+    metrics["mean_episode_return"] = metrics.pop("episode_return_sum") / num_episodes
+    metrics["mean_episode_length"] = metrics.pop("episode_length_sum") / num_episodes
+    # "Undo" the pmean by multiplying back the number of devices
+    metrics["num_completed_episodes"] *= jax.lax.axis_size(DEVICE_AXIS)
+    return metrics
