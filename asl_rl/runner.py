@@ -402,7 +402,7 @@ def _compute_metrics(
         "num_completed_episodes": jnp.sum(done),
         "episode_return_sum": jnp.sum(cumulative_stats.episode_return, where=done),
         "episode_length_sum": jnp.sum(cumulative_stats.episode_length, where=done),
-        "rewards_mean": jnp.mean(rollout.reward),
+        "mean_reward": jnp.mean(rollout.reward),
         "action_std": jnp.mean(rollout.policy_output.std),
         **update_metrics,
     }
