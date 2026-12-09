@@ -1,10 +1,7 @@
-from collections.abc import Callable
 from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
-
-from asl_rl.utils import tree_to_float32
 
 State = Any  # Pytree, defined on a per-env basis
 
@@ -59,67 +56,29 @@ def _has_where(x: Any) -> bool:
     return hasattr(x, "where")
 
 
-class AutoResetWrapper(Environment):
+def step_with_autoreset(
+    env: Environment, key: jax.Array, state: State, action: jax.Array, ctx=None
+) -> tuple[Observation, State, float, bool, bool, dict[str, Any]]:
     # Starts a new episode (via reset_from) whenever one ends. Note that the final
     # obs of each episode is replaced by the first obs of the next one
-    def __init__(self, env: Environment):
-        self._env = env
+    reset_key, step_key = jax.random.split(key)
+    obs, next_state, reward, terminated, truncated, info = env.step(
+        step_key, state, action, ctx
+    )
 
-    def reset(self, key: jax.Array, ctx=None) -> tuple[Observation, State]:
-        return self._env.reset(key, ctx)
+    # Reset whenever the episode ends, for either reason
+    done = jnp.logical_or(terminated, truncated)
 
-    def step(
-        self, key: jax.Array, state: State, action: jax.Array, ctx=None
-    ) -> tuple[Observation, State, float, bool, bool, dict[str, Any]]:
-        reset_key, step_key = jax.random.split(key)
-        obs, next_state, reward, terminated, truncated, info = self._env.step(
-            step_key, state, action, ctx
-        )
+    # Note: use reset_from to carry cross-episode stats, if needed
+    reset_obs, reset_state = env.reset_from(reset_key, next_state, ctx)
 
-        # Reset whenever the episode ends, for either reason
-        done = jnp.logical_or(terminated, truncated)
+    def where_done(reset_v, step_v):
+        if _has_where(step_v):
+            return step_v.where(done, reset_v)
+        return jnp.where(done, reset_v, step_v)
 
-        # Note: use reset_from to carry cross-episode stats, if needed
-        reset_obs, reset_state = self._env.reset_from(reset_key, next_state, ctx)
+    # Select reset state/obs if done is True
+    final_obs = jax.tree.map(where_done, reset_obs, obs, is_leaf=_has_where)
+    final_state = jax.tree.map(where_done, reset_state, next_state, is_leaf=_has_where)
 
-        def where_done(reset_v, step_v):
-            if _has_where(step_v):
-                return step_v.where(done, reset_v)
-            return jnp.where(done, reset_v, step_v)
-
-        # Select reset state/obs if done is True
-        final_obs = jax.tree.map(where_done, reset_obs, obs, is_leaf=_has_where)
-        final_state = jax.tree.map(
-            where_done, reset_state, next_state, is_leaf=_has_where
-        )
-
-        return final_obs, final_state, reward, terminated, truncated, info
-
-    def context(self):
-        return self._env.context()
-
-    @property
-    def action_dim(self) -> int:
-        return self._env.action_dim
-
-
-def vectorize_env_fns(env: Environment) -> tuple[Callable, Callable]:
-    # Vmap reset and step along the env axis. ctx is shared (not vmapped)
-    reset_vmap = jax.vmap(env.reset, in_axes=(0, None), axis_name=ENV_AXIS)
-    step_vmap = jax.vmap(env.step, in_axes=(0, 0, 0, None), axis_name=ENV_AXIS)
-
-    # Cast obs and rewards to float32 for the learner
-    def reset_fn(keys: jax.Array, ctx=None) -> tuple[Observation, State]:
-        obs, state = reset_vmap(keys, ctx)
-        return tree_to_float32(obs), state
-
-    def step_fn(
-        keys: jax.Array, state: State, action: jax.Array, ctx=None
-    ) -> tuple[Observation, State, jax.Array, jax.Array, jax.Array, dict[str, Any]]:
-        obs, state, reward, terminated, truncated, info = step_vmap(
-            keys, state, action, ctx
-        )
-        obs, reward = tree_to_float32((obs, reward))
-        return obs, state, reward, terminated, truncated, info
-
-    return reset_fn, step_fn
+    return final_obs, final_state, reward, terminated, truncated, info

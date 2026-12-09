@@ -16,14 +16,15 @@ from asl_rl import ppo
 from asl_rl.config import PPOConfig
 from asl_rl.env import (
     DEVICE_AXIS,
-    AutoResetWrapper,
+    ENV_AXIS,
     Environment,
     Observation,
-    vectorize_env_fns,
+    State,
+    step_with_autoreset,
 )
 from asl_rl.model import ActorCritic
 from asl_rl.normalizer import Normalizer
-from asl_rl.utils import replicate_attrs
+from asl_rl.utils import replicate_attrs, tree_to_float32
 
 
 class EpisodeStats(NamedTuple):
@@ -69,9 +70,7 @@ class OnPolicyRunner:
         self.cfg = cfg
         self.log_dir = str(log_dir)
         self.logger = logger
-
-        # Vmapped + autoresetting env methods
-        self._vec_reset, self._vec_step = vectorize_env_fns(AutoResetWrapper(env))
+        self.env = env
 
         # Set up sharding (even applies for a single device)
         available_devices = jax.local_devices()
@@ -95,7 +94,7 @@ class OnPolicyRunner:
         # Jitted + sharded reset and step functions
         self._jit_reset = jax.jit(
             jax.shard_map(
-                self._vec_reset,
+                self._vectorized_reset,
                 mesh=mesh,
                 in_specs=(P(DEVICE_AXIS), P()),
                 out_specs=P(DEVICE_AXIS),
@@ -151,6 +150,24 @@ class OnPolicyRunner:
             "network": network.to_dict() if type(network) is ActorCritic else None,
         }
 
+    def _vectorized_reset(self, keys: jax.Array, ctx=None) -> tuple[Observation, State]:
+        vmap_reset = jax.vmap(self.env.reset, in_axes=(0, None), axis_name=ENV_AXIS)
+        obs, state = vmap_reset(keys, ctx)
+        return tree_to_float32(obs), state
+
+    def _vectorized_step(
+        self, keys: jax.Array, state: State, action: jax.Array, ctx=None
+    ) -> tuple[Observation, State, jax.Array, jax.Array, jax.Array, dict[str, Any]]:
+        def step(key, state, action, ctx):
+            return step_with_autoreset(self.env, key, state, action, ctx)
+
+        vmap_step = jax.vmap(step, in_axes=(0, 0, 0, None), axis_name=ENV_AXIS)
+        obs, state, reward, terminated, truncated, info = vmap_step(
+            keys, state, action, ctx
+        )
+        obs, reward = tree_to_float32((obs, reward))
+        return obs, state, reward, terminated, truncated, info
+
     def _update_step(self, runner_state: RunnerState, ctx):
         next_key, local_key = jax.random.split(runner_state.key)
         # Maintain randomness across devices even though the key is replicated
@@ -160,7 +177,7 @@ class OnPolicyRunner:
         # Collect rollout trajectory
         (next_env_state, next_obs, next_episode_stats), rollout, cumulative_stats = (
             _collect_rollout(
-                self._vec_step,
+                self._vectorized_step,
                 runner_state.train_state,
                 runner_state.normalizer,
                 runner_state.env_state,
