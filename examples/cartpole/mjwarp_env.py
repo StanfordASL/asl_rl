@@ -4,6 +4,7 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import mujoco
+from env import cartpole_reward
 from flax import struct
 from mujoco import mjx
 
@@ -96,7 +97,7 @@ class MJWarpCartpoleEnv(Environment):
 
         next_state = MJWarpCartpoleState(data=new_data, time=state.time + 1)
         obs = self._get_obs(next_state)
-        reward = self._get_reward(next_state.data.qpos, next_state.data.qvel, action[0])
+        reward = cartpole_reward(next_state.data.qpos, next_state.data.qvel, action[0])
         terminated = jnp.abs(next_state.data.qpos[0]) >= 1.8  # Hit end of rail
         truncated = next_state.time >= self.max_steps
         info = {}
@@ -114,23 +115,6 @@ class MJWarpCartpoleEnv(Environment):
             ]
         )
         return Observation.symmetric(obs)
-
-    def _get_reward(self, q: jax.Array, v: jax.Array, u: float) -> float:
-        upright = (jnp.cos(q[1]) + 1.0) / 2.0
-        centered = (1.0 + self._gaussian_tolerance(q[0], margin=2.0)) / 2.0
-        small_control = (4.0 + self._quadratic_tolerance(u, margin=1.0)) / 5.0
-        small_velocity = (1.0 + self._gaussian_tolerance(v[1], margin=5.0)) / 2.0
-        return upright * centered * small_control * small_velocity
-
-    def _gaussian_tolerance(self, x: float, margin: float) -> float:
-        gaussian_scale = jnp.sqrt(-2.0 * jnp.log(0.1))
-        scaled = (x / margin) * gaussian_scale
-        return jnp.exp(-0.5 * scaled**2)
-
-    def _quadratic_tolerance(self, x: float, margin: float) -> float:
-        quadratic_scale = jnp.sqrt(1.0 - 0.1)
-        scaled = (x / margin) * quadratic_scale
-        return jnp.maximum(0.0, 1.0 - scaled**2)
 
     @property
     def action_dim(self) -> int:

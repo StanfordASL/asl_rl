@@ -85,25 +85,7 @@ class CartpoleEnv(Environment):
 
         def integration_step(carry, _):
             q_curr, v_curr = carry
-
-            _x, theta = q_curr
-            _x_dot, theta_dot = v_curr
-            # Compute intermediate terms
-            sin_theta = jnp.sin(theta)
-            cos_theta = jnp.cos(theta)
-            force = tau[0]
-            temp = (
-                force + self.pole_mass_x_halflength * theta_dot**2 * sin_theta
-            ) / self.total_mass
-            thetaacc = (self.gravity * sin_theta - cos_theta * temp) / (
-                self.pole_halflength
-                * (4.0 / 3.0 - self.pole_mass * cos_theta**2 / self.total_mass)
-            )
-            xacc = (
-                temp
-                - self.pole_mass_x_halflength * thetaacc * cos_theta / self.total_mass
-            )
-            a = jnp.array([xacc, thetaacc])
+            a = self._forward_dynamics(q_curr, v_curr, tau)
 
             # Semi-implicit euler
             v_next = v_curr + a * self.dt_physics
@@ -122,7 +104,7 @@ class CartpoleEnv(Environment):
 
         next_state = CartpoleState(q=q_next, v=v_next, time=state.time + 1)
         obs = self._get_obs(next_state)
-        reward = self._get_reward(next_state.q, next_state.v, action[0])
+        reward = cartpole_reward(next_state.q, next_state.v, action[0])
         terminated = jnp.abs(next_state.q[0]) >= 1.8  # Hit end of rail
         truncated = next_state.time >= self.max_steps
         info = {}
@@ -141,23 +123,46 @@ class CartpoleEnv(Environment):
         )
         return Observation.symmetric(obs)
 
-    def _get_reward(self, q: jax.Array, v: jax.Array, u: float) -> float:
-        upright = (jnp.cos(q[1]) + 1.0) / 2.0
-        centered = (1.0 + self._gaussian_tolerance(q[0], margin=2.0)) / 2.0
-        small_control = (4.0 + self._quadratic_tolerance(u, margin=1.0)) / 5.0
-        small_velocity = (1.0 + self._gaussian_tolerance(v[1], margin=5.0)) / 2.0
-        return upright * centered * small_control * small_velocity
-
-    def _gaussian_tolerance(self, x: float, margin: float) -> float:
-        gaussian_scale = jnp.sqrt(-2.0 * jnp.log(0.1))
-        scaled = (x / margin) * gaussian_scale
-        return jnp.exp(-0.5 * scaled**2)
-
-    def _quadratic_tolerance(self, x: float, margin: float) -> float:
-        quadratic_scale = jnp.sqrt(1.0 - 0.1)
-        scaled = (x / margin) * quadratic_scale
-        return jnp.maximum(0.0, 1.0 - scaled**2)
+    def _forward_dynamics(
+        self, q: jax.Array, v: jax.Array, tau: jax.Array
+    ) -> jax.Array:
+        # Analytical cartpole dynamics
+        theta = q[1]
+        theta_dot = v[1]
+        sin_theta = jnp.sin(theta)
+        cos_theta = jnp.cos(theta)
+        temp = (
+            tau[0] + self.pole_mass_x_halflength * theta_dot**2 * sin_theta
+        ) / self.total_mass
+        thetaacc = (self.gravity * sin_theta - cos_theta * temp) / (
+            self.pole_halflength
+            * (4.0 / 3.0 - self.pole_mass * cos_theta**2 / self.total_mass)
+        )
+        xacc = (
+            temp - self.pole_mass_x_halflength * thetaacc * cos_theta / self.total_mass
+        )
+        return jnp.array([xacc, thetaacc])
 
     @property
     def action_dim(self) -> int:
         return 1
+
+
+def cartpole_reward(q: jax.Array, v: jax.Array, u: float) -> float:
+    upright = (jnp.cos(q[1]) + 1.0) / 2.0
+    centered = (1.0 + _gaussian_tolerance(q[0], margin=2.0)) / 2.0
+    small_control = (4.0 + _quadratic_tolerance(u, margin=1.0)) / 5.0
+    small_velocity = (1.0 + _gaussian_tolerance(v[1], margin=5.0)) / 2.0
+    return upright * centered * small_control * small_velocity
+
+
+def _gaussian_tolerance(x: float, margin: float) -> float:
+    gaussian_scale = jnp.sqrt(-2.0 * jnp.log(0.1))
+    scaled = (x / margin) * gaussian_scale
+    return jnp.exp(-0.5 * scaled**2)
+
+
+def _quadratic_tolerance(x: float, margin: float) -> float:
+    quadratic_scale = jnp.sqrt(1.0 - 0.1)
+    scaled = (x / margin) * quadratic_scale
+    return jnp.maximum(0.0, 1.0 - scaled**2)
