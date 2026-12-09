@@ -31,7 +31,7 @@ class EpisodeStats(NamedTuple):
     episode_length: jax.Array
 
     @classmethod
-    def initialize(cls, num_envs: int) -> "EpisodeStats":
+    def create(cls, num_envs: int) -> "EpisodeStats":
         return cls(
             episode_return=jnp.zeros(num_envs, jnp.float32),
             episode_length=jnp.zeros(num_envs, jnp.int32),
@@ -203,7 +203,7 @@ class OnPolicyRunner:
         )
         obs, env_state = self._jit_reset(reset_keys, self.env_ctx)
         episode_stats = jax.device_put(
-            EpisodeStats.initialize(self.cfg.num_envs), self.sharded
+            EpisodeStats.create(self.cfg.num_envs), self.sharded
         )
 
         print(
