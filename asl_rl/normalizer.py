@@ -2,6 +2,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from flax import struct
 
 from asl_rl.env import DEVICE_AXIS
@@ -20,14 +21,19 @@ class Normalizer:
     var: Any  # pytree
     count: jax.Array
     enabled: bool = struct.field(pytree_node=False, default=True)
+    # Mask handles when only some observation terms are normalized
+    # (mask has the same structure as the observation, but boolean.
+    # True implies normalize, or use mask = None to normalize all)
+    mask: Any = struct.field(pytree_node=False, default=None)
 
     @classmethod
-    def create(cls, obs_sample, enabled: bool = True) -> "Normalizer":
+    def create(cls, obs_sample, enabled: bool = True, mask=None) -> "Normalizer":
         return cls(
             mean=jax.tree.map(lambda x: jnp.zeros(x.shape[-1]), obs_sample),
             var=jax.tree.map(lambda x: jnp.ones(x.shape[-1]), obs_sample),
             count=jnp.array(1e-4),  # small nonzero prior on init
             enabled=enabled,
+            mask=mask,
         )
 
     def update(self, obs) -> "Normalizer":
@@ -65,6 +71,11 @@ class Normalizer:
             return jnp.maximum(M2 / tot_count, NORMALIZATION_EPS)  # floor on variance
 
         new_var = jax.tree.map(_new_var, self.var, batch_var, delta)
+        # Handle if only certain observation dims are normalized via self.mask
+        # (masked out terms are left at identity statistics)
+        if self.mask is not None:
+            new_mean = _tree_where(self.mask, new_mean, 0.0)
+            new_var = _tree_where(self.mask, new_var, 1.0)
         return self.replace(mean=new_mean, var=new_var, count=tot_count)
 
     def normalize(self, obs, eps: float = NORMALIZATION_EPS):
@@ -73,3 +84,13 @@ class Normalizer:
         return jax.tree.map(
             lambda m, v, x: (x - m) / jnp.sqrt(v + eps), self.mean, self.var, obs
         )
+
+
+def _tree_where(mask, x, fill: float):
+    def _is_leaf(_mask):
+        return _mask is None or type(_mask) is tuple
+
+    def _where(_mask, _x):
+        return _x if _mask is None else jnp.where(np.asarray(_mask), _x, fill)
+
+    return jax.tree.map(_where, mask, x, is_leaf=_is_leaf)

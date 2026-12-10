@@ -1,6 +1,10 @@
 from dataclasses import asdict, dataclass, fields
 from typing import Any, Literal
 
+import numpy as np
+
+from asl_rl.env import Observation
+
 
 @dataclass(frozen=True)
 class PPOConfig:
@@ -44,9 +48,13 @@ class PPOConfig:
     use_clipped_value_loss: bool = True
     """Whether to clip the value function / critic update (mirroring the policy / actor)"""
 
-    # Misc
+    # Normalization
     obs_normalization: bool = False
     """Whether to normalize the observations"""
+    obs_normalization_mask: Observation | None = None
+    """Which obs dims to normalize, as a boolean mask (True = normalize, False = don't). None = no masking"""
+
+    # Misc
     save_interval: int = 100
     """Number of iterations between checkpoints. 0 = save only at end of training"""
     log_interval: int = 1
@@ -57,6 +65,13 @@ class PPOConfig:
     """Number of GPUs/TPUs to use"""
 
     def __post_init__(self):
+        mask = self.obs_normalization_mask
+        if mask is not None:
+            # Store the mask as hashable tuples
+            mask = Observation(
+                actor=_to_tuple(mask.actor), critic=_to_tuple(mask.critic)
+            )
+            object.__setattr__(self, "obs_normalization_mask", mask)
         assert self.schedule in ("fixed", "adaptive"), self.schedule
         assert self.num_envs >= 1
         assert self.num_steps_per_env >= 1
@@ -87,3 +102,10 @@ class PPOConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+# Helpers #
+
+
+def _to_tuple(mask) -> tuple[bool, ...] | None:
+    return None if mask is None else tuple(np.asarray(mask, bool).tolist())
