@@ -58,11 +58,12 @@ def _has_where(x: Any) -> bool:
 
 def step_with_autoreset(
     env: Environment, key: jax.Array, state: State, action: jax.Array, ctx=None
-) -> tuple[Observation, State, float, bool, bool, dict[str, Any]]:
-    # Starts a new episode (via reset_from) whenever one ends. Note that the final
-    # obs of each episode is replaced by the first obs of the next one
+) -> tuple[Observation, State, float, bool, bool, dict[str, Any], Observation]:
+    # Starts a new episode (via reset_from) whenever one ends. The returned obs is
+    # then the first obs of the next episode, so the pre-reset obs is also returned
+    # (last), for bootstrapping the value of truncated episodes
     reset_key, step_key = jax.random.split(key)
-    obs, next_state, reward, terminated, truncated, info = env.step(
+    step_obs, step_state, reward, terminated, truncated, info = env.step(
         step_key, state, action, ctx
     )
 
@@ -70,7 +71,7 @@ def step_with_autoreset(
     done = jnp.logical_or(terminated, truncated)
 
     # Note: use reset_from to carry cross-episode stats, if needed
-    reset_obs, reset_state = env.reset_from(reset_key, next_state, ctx)
+    reset_obs, reset_state = env.reset_from(reset_key, step_state, ctx)
 
     def where_done(reset_v, step_v):
         if _has_where(step_v):
@@ -78,7 +79,7 @@ def step_with_autoreset(
         return jnp.where(done, reset_v, step_v)
 
     # Select reset state/obs if done is True
-    final_obs = jax.tree.map(where_done, reset_obs, obs, is_leaf=_has_where)
-    final_state = jax.tree.map(where_done, reset_state, next_state, is_leaf=_has_where)
+    next_obs = jax.tree.map(where_done, reset_obs, step_obs, is_leaf=_has_where)
+    next_state = jax.tree.map(where_done, reset_state, step_state, is_leaf=_has_where)
 
-    return final_obs, final_state, reward, terminated, truncated, info
+    return next_obs, next_state, reward, terminated, truncated, info, step_obs

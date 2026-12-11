@@ -159,16 +159,18 @@ class OnPolicyRunner:
 
     def _vectorized_step(
         self, keys: jax.Array, state: State, action: jax.Array, ctx=None
-    ) -> tuple[Observation, State, jax.Array, jax.Array, jax.Array, dict[str, Any]]:
+    ) -> tuple[
+        Observation, State, jax.Array, jax.Array, jax.Array, dict[str, Any], Observation
+    ]:
         def step(key, state, action, ctx):
             return step_with_autoreset(self.env, key, state, action, ctx)
 
         vmap_step = jax.vmap(step, in_axes=(0, 0, 0, None), axis_name=ENV_AXIS)
-        obs, state, reward, terminated, truncated, info = vmap_step(
+        obs, state, reward, terminated, truncated, info, pre_reset_obs = vmap_step(
             keys, state, action, ctx
         )
-        obs, reward = tree_to_float32((obs, reward))
-        return obs, state, reward, terminated, truncated, info
+        obs, reward, pre_reset_obs = tree_to_float32((obs, reward, pre_reset_obs))
+        return obs, state, reward, terminated, truncated, info, pre_reset_obs
 
     def _update_step(self, runner_state: RunnerState, ctx):
         next_key, local_key = jax.random.split(runner_state.key)
@@ -380,8 +382,15 @@ def _collect_rollout(
 
         # Environment step
         keys_step = jax.random.split(env_key, num_envs)
-        next_obs, next_env_state, reward, terminated, truncated, info = step_fn(
-            keys_step, env_state, policy_output.action, ctx
+        next_obs, next_env_state, reward, terminated, truncated, info, pre_reset_obs = (
+            step_fn(keys_step, env_state, policy_output.action, ctx)
+        )
+        # Value of the pre-reset obs, for bootstrapping truncated episodes
+        norm_pre_reset_obs = normalizer.normalize(pre_reset_obs)
+        _, _, bootstrap_value = train_state.apply_fn(
+            {"params": train_state.params},
+            norm_pre_reset_obs.actor,
+            norm_pre_reset_obs.critic,
         )
 
         # Running stats for the episode, and zero out envs that reset
@@ -399,6 +408,7 @@ def _collect_rollout(
             reward=reward,
             terminated=terminated,
             truncated=truncated,
+            bootstrap_value=bootstrap_value,
             obs=obs,
             info=info,
         )

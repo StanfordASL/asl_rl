@@ -38,6 +38,7 @@ class Transition(NamedTuple):
     reward: jax.Array  # (num_envs,)
     terminated: jax.Array  # (num_envs,)
     truncated: jax.Array  # (num_envs,)
+    bootstrap_value: jax.Array  # (num_envs,) V(s_{t+1}) before any reset
     info: dict[str, jax.Array]  # for logging only (not used by PPO)
 
 
@@ -57,17 +58,17 @@ def calculate_gae(
     values: jax.Array,  # (num_steps, num_envs)
     terminated: jax.Array,  # (num_steps, num_envs)
     truncated: jax.Array,  # (num_steps, num_envs)
+    bootstrap_values: jax.Array,  # (num_steps, num_envs) V(s_{t+1}) before any reset
     last_val: jax.Array,  # (num_envs,) value of the observation after the rollout
     gamma: float,
     lam: float,
 ) -> tuple[jax.Array, jax.Array]:
-    # Add next value back in advance of GAE zeroing it at the end of an episode.
-    # Note: observations after truncations are lost, so V(s_t) is
-    # used as a proxy for V(s_{t+1}) (as in rsl_rl)
+    # Bootstrap truncated (not terminated) episodes with V(s_{t+1}) of the pre-reset
+    # obs, in advance of GAE zeroing the next value at the end of an episode
     truncations = jnp.logical_and(truncated, jnp.logical_not(terminated)).astype(
         rewards.dtype
     )
-    rewards = rewards + gamma * values * truncations
+    rewards = rewards + gamma * bootstrap_values * truncations
     dones = jnp.logical_or(terminated, truncated)
 
     def _get_advantages(gae_and_next_value, step_data):
@@ -297,6 +298,7 @@ def update(
         values=rollout.policy_output.value,
         terminated=rollout.terminated,
         truncated=rollout.truncated,
+        bootstrap_values=rollout.bootstrap_value,
         last_val=last_val,
         gamma=cfg.gamma,
         lam=cfg.lam,
