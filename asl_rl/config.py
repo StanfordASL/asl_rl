@@ -47,6 +47,8 @@ class PPOConfig:
     """Weight of the value/critic term in the PPO loss. Balances critic learning relative to the policy"""
     use_clipped_value_loss: bool = True
     """Whether to clip the value function / critic update (mirroring the policy / actor)"""
+    symmetry_loss_coef: float = 0.0
+    """Symmetry loss coefficient for the actor. Requires mirror_observation/mirror_action in the env. 0=disabled"""
 
     # Normalization
     obs_normalization: bool = False
@@ -81,6 +83,7 @@ class PPOConfig:
         assert self.log_interval >= 1
         assert self.save_interval >= 0
         assert self.lr_min <= self.lr_max
+        assert self.symmetry_loss_coef >= 0.0
         assert self.num_envs % self.num_devices == 0
         batch_size_per_device = self.num_steps_per_env * self.num_envs_per_device
         assert batch_size_per_device % self.num_minibatches == 0
@@ -88,6 +91,10 @@ class PPOConfig:
     @property
     def num_envs_per_device(self) -> int:
         return self.num_envs // self.num_devices
+
+    @property
+    def use_symmetry(self) -> bool:
+        return self.symmetry_loss_coef > 0.0
 
     @classmethod
     def from_dict(cls, cfg: dict[str, Any]) -> "PPOConfig":

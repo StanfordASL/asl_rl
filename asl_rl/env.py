@@ -44,11 +44,24 @@ class Environment:
     ) -> tuple[Observation, State, float, bool, bool, dict[str, Any]]:
         raise NotImplementedError
 
+    def mirror_observation(self, obs: Observation) -> Observation:
+        # (Optional, for symmmetry) Reflect an observation across the
+        # env's symmetry plane. See also: mirror_action
+        raise NotImplementedError
+
+    def mirror_action(self, action: jax.Array) -> jax.Array:
+        # (Optional, for symmmetry) Reflect an action across the
+        # env's symmetry plane. See also: mirror_observation
+        raise NotImplementedError
+
     @property
     def action_dim(self) -> int:
         # Size of the action vector. Note: actions are not clipped or scaled by
         # the runner; any action processing is part of the env's step()
         raise NotImplementedError
+
+
+# Helpers #
 
 
 def _has_where(x: Any) -> bool:
@@ -82,3 +95,34 @@ def step_with_autoreset(
     final_state = jax.tree.map(where_done, reset_state, next_state, is_leaf=_has_where)
 
     return final_obs, final_state, reward, terminated, truncated, info
+
+
+def check_mirror(env: Environment, key: jax.Array) -> None:
+    # Checks that the mirror_observation and mirror_action preserves shape
+    # and that they are involutions (mirroring twice = identity)
+    reset_key, obs_key, action_key = jax.random.split(key, 3)
+    obs_shapes, _ = jax.eval_shape(env.reset, reset_key, env.context())
+    leaves, treedef = jax.tree.flatten(obs_shapes)
+    keys = jax.random.split(obs_key, len(leaves))
+    obs = jax.tree.unflatten(
+        treedef, [jax.random.normal(k, x.shape, x.dtype) for k, x in zip(keys, leaves)]
+    )
+    action = jax.random.normal(action_key, (env.action_dim,))
+
+    for name, fn, x in [
+        ("mirror_observation", env.mirror_observation, obs),
+        ("mirror_action", env.mirror_action, action),
+    ]:
+        try:
+            mirrored = fn(x)
+        except NotImplementedError as e:
+            raise NotImplementedError(
+                f"Symmetry requires the env to implement {name}"
+            ) from e
+        if jax.tree.map(jnp.shape, mirrored) != jax.tree.map(jnp.shape, x):
+            raise ValueError(f"{name} changed the shape/structure of its input")
+        twice = jax.tree.leaves(fn(mirrored))
+        if not all(
+            jnp.allclose(a, b, atol=1e-5) for a, b in zip(twice, jax.tree.leaves(x))
+        ):
+            raise ValueError(f"{name} is not an involution (mirroring twice != input)")

@@ -20,6 +20,7 @@ from asl_rl.env import (
     Environment,
     Observation,
     State,
+    check_mirror,
     step_with_autoreset,
 )
 from asl_rl.model import ActorCritic
@@ -126,6 +127,10 @@ class OnPolicyRunner:
         if isinstance(network, ActorCritic):
             assert network.action_dim == env.action_dim
 
+        if self.cfg.use_symmetry:
+            self.key, mirror_key = jax.random.split(self.key)
+            check_mirror(env, mirror_key)
+
         self.key, init_key = jax.random.split(self.key)
         variables = network.init(init_key, obs_template.actor, obs_template.critic)
         self.train_state = TrainState.create(
@@ -200,6 +205,8 @@ class OnPolicyRunner:
             next_obs,
             update_key,
             self.cfg,
+            mirror_observation_fn=self.env.mirror_observation,
+            mirror_action_fn=self.env.mirror_action,
         )
         all_metrics = _compute_metrics(rollout, cumulative_stats, update_metrics)
 

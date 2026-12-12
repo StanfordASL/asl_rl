@@ -50,6 +50,8 @@ class Batch(NamedTuple):
     # From GAE
     advantage: jax.Array  # raw (normalized inside _sgd_update)
     target: jax.Array  # value target (returns)
+    # For the symmetry loss: normalize(mirror_observation_fn(obs)). None if disabled
+    norm_mirror_obs: Observation | None = None
 
 
 def calculate_gae(
@@ -144,6 +146,7 @@ def loss_fn(
     apply_fn: Callable,
     batch: Batch,
     cfg: PPOConfig,
+    mirror_action_fn: Callable | None = None,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
     new_mean, new_std, new_value = apply_fn(
         {"params": params}, batch.norm_obs.actor, batch.norm_obs.critic
@@ -178,13 +181,30 @@ def loss_fn(
     total_loss = (
         policy_loss + cfg.value_loss_coef * value_loss - cfg.entropy_coef * entropy
     )
-    return total_loss, {
+    metrics = {
         "loss": total_loss,
         "policy_loss": policy_loss,
         "value_loss": value_loss,
         "entropy": entropy,
         "kl": kl,
     }
+
+    if cfg.use_symmetry:
+        mirror_mean, _, _ = apply_fn(
+            {"params": params},
+            batch.norm_mirror_obs.actor,
+            batch.norm_mirror_obs.critic,
+        )
+        # Symmetry loss: the action mean for a mirrored obs should equal the
+        # mirrored action mean for the original obs
+        symmetry_loss = jnp.mean(
+            jnp.square(mirror_mean - jax.vmap(mirror_action_fn)(new_mean))
+        )
+        total_loss = total_loss + cfg.symmetry_loss_coef * symmetry_loss
+        metrics["loss"] = total_loss
+        metrics["symmetry_loss"] = symmetry_loss
+
+    return total_loss, metrics
 
 
 def normalize_advantages(advantages: jax.Array) -> jax.Array:
@@ -235,6 +255,7 @@ def _sgd_update(
     batch: Batch,
     key: jax.Array,
     cfg: PPOConfig,
+    mirror_action_fn: Callable | None = None,
 ) -> tuple[TrainState, dict[str, jax.Array]]:
     batch = batch._replace(advantage=normalize_advantages(batch.advantage))
 
@@ -254,7 +275,11 @@ def _sgd_update(
         def _update_minibatch(train_state, minibatch):
             grad_fn = jax.value_and_grad(loss_fn, has_aux=True)
             (_, metrics), grads = grad_fn(
-                train_state.params, train_state.apply_fn, minibatch, cfg
+                train_state.params,
+                train_state.apply_fn,
+                minibatch,
+                cfg,
+                mirror_action_fn,
             )
 
             # Average gradients across devices
@@ -287,6 +312,8 @@ def update(
     next_obs: Observation,
     key: jax.Array,
     cfg: PPOConfig,
+    mirror_observation_fn: Callable | None = None,
+    mirror_action_fn: Callable | None = None,
 ) -> tuple[TrainState, Normalizer, dict[str, jax.Array]]:
     norm_next_obs = normalizer.normalize(next_obs)
     _, _, last_val = train_state.apply_fn(
@@ -301,16 +328,34 @@ def update(
         gamma=cfg.gamma,
         lam=cfg.lam,
     )
+    norm_mirror_obs = None
+    if cfg.use_symmetry:
+        assert mirror_observation_fn is not None
+        assert mirror_action_fn is not None
+        # Mirror in raw obs space (before normalization), over (num_steps, num_envs)
+        mirror_obs = jax.vmap(jax.vmap(mirror_observation_fn))(rollout.obs)
+        norm_mirror_obs = normalizer.normalize(mirror_obs)
     batch = Batch(
         norm_obs=normalizer.normalize(rollout.obs),
         policy_output=rollout.policy_output,
         advantage=advantages,
         target=targets,
+        norm_mirror_obs=norm_mirror_obs,
     )
-    new_train_state, minibatch_metrics = _sgd_update(train_state, batch, key, cfg)
+    new_train_state, minibatch_metrics = _sgd_update(
+        train_state, batch, key, cfg, mirror_action_fn
+    )
 
     metrics = {k: jnp.mean(v) for k, v in minibatch_metrics.items()}
     metrics["learning_rate"] = get_lr(new_train_state, cfg)
 
-    new_normalizer = normalizer.update(rollout.obs)
+    # Update normalizer
+    normalizer_obs = rollout.obs
+    if cfg.use_symmetry:
+        # Include mirror obs into normalizer stats so it stays symmetric
+        normalizer_obs = jax.tree.map(
+            lambda a, b: jnp.concatenate([a, b]), rollout.obs, mirror_obs
+        )
+    new_normalizer = normalizer.update(normalizer_obs)
+
     return new_train_state, new_normalizer, metrics
