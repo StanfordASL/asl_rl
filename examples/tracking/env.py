@@ -227,7 +227,6 @@ class TrackingEnv(Environment):
         self.cfg = cfg
         m = mujoco.MjModel.from_xml_path(str(g1.SCENE_XML))
         m.opt.timestep = cfg.sim_dt
-        self.mj_model = m
         self.mjx_model = mjx.put_model(m, impl="warp")
         # Data buffers are allocated once and only their state fields are
         # overwritten on reset (allocating inside the traced reset leaks memory)
