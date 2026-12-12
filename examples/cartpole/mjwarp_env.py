@@ -31,9 +31,7 @@ class MJWarpCartpoleEnv(Environment):
         self.decimation = 5  # 20 Hz control
         self.max_steps = 1000  # 50 sec
 
-    def reset(
-        self, key: jax.Array, ctx=None
-    ) -> tuple[Observation, MJWarpCartpoleState]:
+    def reset(self, key: jax.Array) -> tuple[Observation, MJWarpCartpoleState]:
         key_q, key_v = jax.random.split(key)
         q = jax.random.uniform(
             key_q,
@@ -57,7 +55,7 @@ class MJWarpCartpoleEnv(Environment):
         return self._get_obs(state), state
 
     def step(
-        self, key: jax.Array, state: MJWarpCartpoleState, action: jax.Array, ctx=None
+        self, key: jax.Array, state: MJWarpCartpoleState, action: jax.Array
     ) -> tuple[Observation, MJWarpCartpoleState, float, bool, bool, dict[str, Any]]:
         action = jnp.clip(action, -1.0, 1.0).astype(jnp.float32)
         data = state.data.replace(ctrl=action)
