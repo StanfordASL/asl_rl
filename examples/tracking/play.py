@@ -60,11 +60,11 @@ def main():
 
     @jax.jit
     def act(frame, anchor_quat, gyro, joint_pos, joint_vel, last_action):
-        ref_motion = motion[frame]
-        anchor_ori = anchor_orientation_6d(ref_motion, anchor_quat)
+        motion_frame = motion[frame]
+        anchor_ori = anchor_orientation_6d(motion_frame, anchor_quat)
         obs = actor_observation(
-            ref_motion.joint_pos,
-            ref_motion.joint_vel,
+            motion_frame.joint_pos,
+            motion_frame.joint_vel,
             anchor_ori,
             gyro,
             joint_pos,
