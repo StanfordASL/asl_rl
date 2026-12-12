@@ -72,18 +72,20 @@ def calculate_gae(
     bootstrapped_rewards = rewards + gamma * values * truncations
     dones = jnp.logical_or(terminated, truncated)
 
-    def _get_advantages(gae_and_next_value, step_data):
-        gae, next_value = gae_and_next_value
-        reward, value, done = step_data
+    def _gae_step(carry, x):
+        gae, next_value = carry
+        reward, value, done = x
         delta = reward + gamma * next_value * (1.0 - done) - value
         gae = delta + gamma * lam * (1.0 - done) * gae
+        # This scan is run in reverse, so value -> next_value for the next step
         return (gae, value), gae
 
-    step_data = (bootstrapped_rewards, values, dones)
+    init_carry = (jnp.zeros_like(last_val), last_val)  # (gae, next_value)
+    xs = (bootstrapped_rewards, values, dones)
     _, advantages = jax.lax.scan(
-        _get_advantages,
-        (jnp.zeros_like(last_val), last_val),
-        step_data,
+        _gae_step,
+        init_carry,
+        xs,
         reverse=True,
     )
     value_targets = advantages + values
