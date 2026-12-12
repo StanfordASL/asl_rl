@@ -24,7 +24,7 @@ from env import (
     anchor_orientation_6d,
     reference_state,
 )
-from motion import MotionLoader
+from motion import Motion
 
 from asl_rl import latest_checkpoint, load_policy
 
@@ -56,13 +56,14 @@ def main():
     anchor_id = m.body(g1.ANCHOR_BODY).id
     gyro_adr = m.sensor(g1.GYRO_SENSOR).adr[0]
     body_ids = np.array([m.body(n).id for n in g1.TRACKED_BODY_NAMES])
-    motion = MotionLoader(args.motion_file, m, body_ids)
+    motion = Motion.load(args.motion_file, m, body_ids)
 
     @jax.jit
     def act(frame, anchor_quat, gyro, joint_pos, joint_vel, last_action):
-        anchor_ori = anchor_orientation_6d(motion, frame, anchor_quat)
+        ref_motion = motion[frame]
+        anchor_ori = anchor_orientation_6d(ref_motion, anchor_quat)
         obs = actor_observation(
-            motion, frame, anchor_ori, gyro, joint_pos, joint_vel, last_action
+            ref_motion, anchor_ori, gyro, joint_pos, joint_vel, last_action
         )
         assert obs.shape == (obs_dim,), "Obs layout doesn't match checkpoint"
         obs = jnp.clip(jnp.nan_to_num(obs), -cfg.obs_clip, cfg.obs_clip)
@@ -71,7 +72,7 @@ def main():
     lowers, uppers = m.jnt_range[1:].T
 
     def reset():
-        qpos, qvel = reference_state(motion, 0, cfg, lowers, uppers)
+        qpos, qvel = reference_state(motion[0], cfg, lowers, uppers)
         mujoco.mj_resetData(m, d)
         d.qpos[:], d.qvel[:] = qpos, qvel
         mujoco.mj_forward(m, d)
@@ -81,7 +82,7 @@ def main():
     with mujoco.viewer.launch_passive(m, d) as viewer:
         while viewer.is_running():
             step_start = time.time()
-            frame = min(step, motion.time_step_total - 1)
+            frame = min(step, motion.num_frames - 1)
             action = np.asarray(
                 act(
                     frame,
@@ -97,7 +98,7 @@ def main():
             viewer.sync()
             step, last_action = step + 1, action
 
-            if step >= motion.time_step_total - 1:
+            if step >= motion.num_frames - 1:
                 reset()
                 step, last_action = 0, np.zeros(m.nu)
 

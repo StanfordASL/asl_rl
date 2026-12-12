@@ -19,17 +19,34 @@ and for each tracked body, from MuJoCo forward kinematics,
 from collections.abc import Sequence
 from pathlib import Path
 
+import jax
 import jax.numpy as jnp
 import mujoco
 import numpy as np
+from flax import struct
 
 FPS = 50.0
 
 
-class MotionLoader:
-    def __init__(
-        self, motion_file: str | Path, model: mujoco.MjModel, body_ids: Sequence[int]
-    ) -> None:
+@struct.dataclass
+class Motion:
+    """Joint and tracked-body kinematics
+
+    Either a reference trajectory (leading time axis), or a single instant, such
+    as motion[frame] or the robot's current state
+    """
+
+    joint_pos: jax.Array
+    joint_vel: jax.Array
+    body_pos_w: jax.Array
+    body_quat_w: jax.Array
+    body_lin_vel_w: jax.Array
+    body_ang_vel_w: jax.Array
+
+    @classmethod
+    def load(
+        cls, motion_file: str | Path, model: mujoco.MjModel, body_ids: Sequence[int]
+    ) -> "Motion":
         """Load a frax.ik motion, keeping the bodies with these MuJoCo body ids"""
         with np.load(motion_file) as f:
             q = np.asarray(f["q"], dtype=np.float64)
@@ -38,13 +55,20 @@ class MotionLoader:
         joints = [model.joint(i).name for i in range(1, model.njnt)]
         q = np.concatenate([q[:, :7], q[:, [7 + names.index(n) for n in joints]]], 1)
         arrays = reference_terms(model, resample(q, fps), np.asarray(body_ids))
-        self.time_step_total = int(arrays["joint_pos"].shape[0])
-        self.joint_pos = jnp.asarray(arrays["joint_pos"], dtype=jnp.float32)
-        self.joint_vel = jnp.asarray(arrays["joint_vel"], dtype=jnp.float32)
-        self.body_pos_w = jnp.asarray(arrays["body_pos_w"], dtype=jnp.float32)
-        self.body_quat_w = jnp.asarray(arrays["body_quat_w"], dtype=jnp.float32)
-        self.body_lin_vel_w = jnp.asarray(arrays["body_lin_vel_w"], dtype=jnp.float32)
-        self.body_ang_vel_w = jnp.asarray(arrays["body_ang_vel_w"], dtype=jnp.float32)
+        return cls(**{k: jnp.asarray(v, dtype=jnp.float32) for k, v in arrays.items()})
+
+    @property
+    def num_frames(self) -> int:
+        """Trajectory length"""
+        self._assert_is_trajectory()
+        return self.joint_pos.shape[0]
+
+    def __getitem__(self, frame) -> "Motion":
+        self._assert_is_trajectory()
+        return jax.tree.map(lambda x: x[frame], self)
+
+    def _assert_is_trajectory(self):
+        assert self.joint_pos.ndim == 2, "Expected the trajectory to have a time axis"
 
 
 def reference_terms(

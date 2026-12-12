@@ -14,7 +14,7 @@ import numpy as np
 from adaptive_sampling import AdaptiveSampler
 from domain_randomization import DomainRandomizer, DRParams
 from flax import struct
-from motion import MotionLoader
+from motion import Motion
 from mujoco import mjx
 
 from asl_rl import ENV_AXIS, Environment, Observation
@@ -84,30 +84,28 @@ class TrackingConfig:
     reward_clip: float = 100.0
 
 
-def anchored_body_poses(
-    motion: MotionLoader,
-    frame: jax.Array,
-    robot_anchor_pos: jax.Array,
-    robot_anchor_quat: jax.Array,
-) -> tuple[jax.Array, jax.Array]:
-    """Reference body poses at `frame`, re-anchored to the robot"""
+def reanchor(ref_motion: Motion, robot_motion: Motion) -> Motion:
+    """The reference motion, moved to the robot's anchor xy position and yaw"""
     anchor = g1.ANCHOR_IDX
-    ref_pos = motion.body_pos_w[frame]
-    ref_quat = motion.body_quat_w[frame]
-    ref_anchor_pos = ref_pos[anchor]
-    ref_anchor_quat = ref_quat[anchor]
-    delta_pos = robot_anchor_pos.at[2].set(ref_anchor_pos[2])
+    ref_anchor_pos = ref_motion.body_pos_w[anchor]
+    ref_anchor_quat = ref_motion.body_quat_w[anchor]
+    delta_pos = robot_motion.body_pos_w[anchor].at[2].set(ref_anchor_pos[2])
     delta_ori = mu.yaw_quat(
-        mu.quat_mul(robot_anchor_quat, mu.quat_inv(ref_anchor_quat))
+        mu.quat_mul(robot_motion.body_quat_w[anchor], mu.quat_inv(ref_anchor_quat))
     )
-    delta_ori = jnp.broadcast_to(delta_ori, ref_quat.shape)
-    body_pos = delta_pos + mu.quat_apply(delta_ori, ref_pos - ref_anchor_pos)
-    return body_pos, mu.quat_mul(delta_ori, ref_quat)
+    delta_ori = jnp.broadcast_to(delta_ori, ref_motion.body_quat_w.shape)
+    return ref_motion.replace(
+        body_pos_w=delta_pos
+        + mu.quat_apply(delta_ori, ref_motion.body_pos_w - ref_anchor_pos),
+        body_quat_w=mu.quat_mul(delta_ori, ref_motion.body_quat_w),
+        body_lin_vel_w=mu.quat_apply(delta_ori, ref_motion.body_lin_vel_w),
+        body_ang_vel_w=mu.quat_apply(delta_ori, ref_motion.body_ang_vel_w),
+    )
 
 
+# TODO: decide if this should take in a yaw-invariant orientation?
 def actor_observation(
-    motion: MotionLoader,
-    frame: jax.Array,
+    ref_motion: Motion,
     anchor_ori_6d: jax.Array,
     base_ang_vel: jax.Array,
     joint_pos: jax.Array,
@@ -116,8 +114,8 @@ def actor_observation(
 ) -> jax.Array:
     return jnp.concatenate(
         [
-            motion.joint_pos[frame],
-            motion.joint_vel[frame],
+            ref_motion.joint_pos,
+            ref_motion.joint_vel,
             anchor_ori_6d,
             base_ang_vel,
             joint_pos,
@@ -128,23 +126,22 @@ def actor_observation(
 
 
 def anchor_orientation_6d(
-    motion: MotionLoader, frame: jax.Array, robot_anchor_quat: jax.Array
+    ref_motion: Motion, robot_anchor_quat: jax.Array
 ) -> jax.Array:
-    ref_quat = motion.body_quat_w[frame, g1.ANCHOR_IDX]
+    ref_quat = ref_motion.body_quat_w[g1.ANCHOR_IDX]
     relative = mu.quat_mul(mu.quat_inv(robot_anchor_quat), ref_quat)
     return mu.matrix_from_quat(relative)[..., :2].reshape(-1)
 
 
 def reference_state(
-    motion: MotionLoader,
-    frame: jax.Array,
+    ref_motion: Motion,
     cfg: TrackingConfig,
     joint_lowers: jax.Array,
     joint_uppers: jax.Array,
     key: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
-    """(qpos, qvel) at a reference frame. With `key``, adds RSI noise"""
-    joint_pos = motion.joint_pos[frame]
+    """(qpos, qvel) matching a reference instant. With `key`, adds RSI noise"""
+    joint_pos = ref_motion.joint_pos
     pose_noise = jnp.zeros(6)
     vel_noise = jnp.zeros(6)
     joint_noise = jnp.zeros_like(joint_pos)
@@ -163,18 +160,18 @@ def reference_state(
             minval=-cfg.rsi_joint_pos,
             maxval=cfg.rsi_joint_pos,
         )
-    root_pos = motion.body_pos_w[frame, 0] + pose_noise[:3]
+    root_pos = ref_motion.body_pos_w[0] + pose_noise[:3]
     root_quat = mu.quat_mul(
         mu.quat_from_euler_xyz(pose_noise[3], pose_noise[4], pose_noise[5]),
-        motion.body_quat_w[frame, 0],
+        ref_motion.body_quat_w[0],
     )
-    lin_vel = motion.body_lin_vel_w[frame, 0] + vel_noise[:3]
-    ang_vel = motion.body_ang_vel_w[frame, 0] + vel_noise[3:]
+    lin_vel = ref_motion.body_lin_vel_w[0] + vel_noise[:3]
+    ang_vel = ref_motion.body_ang_vel_w[0] + vel_noise[3:]
     joint_pos = jnp.clip(joint_pos + joint_noise, joint_lowers, joint_uppers)
     qpos = jnp.concatenate([root_pos, root_quat, joint_pos])
     # Free-joint angular velocity is in the body frame
     ang_vel_b = mu.quat_apply_inverse(root_quat, ang_vel)
-    return qpos, jnp.concatenate([lin_vel, ang_vel_b, motion.joint_vel[frame]])
+    return qpos, jnp.concatenate([lin_vel, ang_vel_b, ref_motion.joint_vel])
 
 
 def push(data: mjx.Data, step, interval, key: jax.Array, velocity) -> mjx.Data:
@@ -189,14 +186,6 @@ def soft_joint_limits(m: mujoco.MjModel, factor: float) -> tuple[jax.Array, jax.
     lowers, uppers = m.jnt_range[1:].T
     center, half = (lowers + uppers) / 2, (uppers - lowers) / 2
     return jnp.array(center - half * factor), jnp.array(center + half * factor)
-
-
-def body_vel_w(data: mjx.Data, body_ids, body_rootid) -> tuple[jax.Array, jax.Array]:
-    """(lin, ang) world velocity of bodies at their origins."""
-    cvel = data.cvel[body_ids]  # [ang, lin] about the subtree COM
-    com = data.subtree_com[body_rootid[body_ids]]
-    lin = cvel[:, 3:] - jnp.cross(cvel[:, :3], com - data.xpos[body_ids])
-    return lin, cvel[:, :3]
 
 
 def sq_dist(a: jax.Array, b: jax.Array) -> jax.Array:
@@ -258,15 +247,14 @@ class TrackingEnv(Environment):
         )
 
         self.body_ids = np.array([m.body(n).id for n in g1.TRACKED_BODY_NAMES])
-        self.body_rootid = jnp.array(m.body_rootid)
+        self.body_root_ids = jnp.array(m.body_rootid[self.body_ids])
         self.linvel_adr = int(m.sensor(g1.LOCAL_LINVEL_SENSOR).adr[0])
         self.gyro_adr = int(m.sensor(g1.GYRO_SENSOR).adr[0])
 
-        self.motion = MotionLoader(cfg.motion_file, m, self.body_ids)
-        self.num_frames = self.motion.time_step_total
+        self.motion = Motion.load(cfg.motion_file, m, self.body_ids)
         self.sampler = AdaptiveSampler(
-            num_frames=self.num_frames,
-            num_bins=self.num_frames // round(1 / cfg.ctrl_dt) + 1,
+            num_frames=self.motion.num_frames,
+            num_bins=self.motion.num_frames // round(1 / cfg.ctrl_dt) + 1,
             kernel_size=cfg.adaptive_kernel_size,
             kernel_decay=cfg.adaptive_kernel_decay,
             uniform_ratio=cfg.adaptive_uniform_ratio,
@@ -287,7 +275,22 @@ class TrackingEnv(Environment):
         return self.nu
 
     def _frame(self, state: TrackingState) -> jax.Array:
-        return jnp.minimum(state.start_frame + state.step, self.num_frames - 1)
+        return jnp.minimum(state.start_frame + state.step, self.motion.num_frames - 1)
+
+    def _data_to_robot_motion(self, data: mjx.Data) -> Motion:
+        # Extract the motion-relevant quantities from the current mjx-warp sim data
+        ids = self.body_ids
+        cvel = data.cvel[ids]  # cvel is [ang, lin] about subtree CoM
+        com = data.subtree_com[self.body_root_ids]
+        lin_vel = cvel[:, 3:] - jnp.cross(cvel[:, :3], com - data.xpos[ids])
+        return Motion(
+            joint_pos=data.qpos[7:],
+            joint_vel=data.qvel[6:],
+            body_pos_w=data.xpos[ids],
+            body_quat_w=data.xquat[ids],
+            body_lin_vel_w=lin_vel,
+            body_ang_vel_w=cvel[:, :3],
+        )
 
     def reset(self, key: jax.Array, ctx=None) -> tuple[Observation, TrackingState]:
         return self._reset(key, self.sampler.init())
@@ -306,7 +309,7 @@ class TrackingEnv(Environment):
         model = self.randomizer.randomize_model(self.mjx_model, dr_params)
         frame = self.sampler.sample(failure_ema, frame_key)
         qpos, qvel = reference_state(
-            self.motion, frame, cfg, self.soft_lowers, self.soft_uppers, rsi_key
+            self.motion[frame], cfg, self.soft_lowers, self.soft_uppers, rsi_key
         )
         data = self.data_template.replace(qpos=qpos, qvel=qvel, ctrl=qpos[7:])
         data = mjx.forward(model, data)
@@ -329,7 +332,9 @@ class TrackingEnv(Environment):
             dr_params=dr_params,
             sampler_failure_ema=failure_ema,
         )
-        return self._get_obs(state, frame, obs_key), state
+        ref_motion = self.motion[frame]
+        robot_motion = self._data_to_robot_motion(data)
+        return self._get_obs(state, ref_motion, robot_motion, obs_key), state
 
     def step(self, key: jax.Array, state: TrackingState, action: jax.Array, ctx=None):
         push_key, obs_key = jax.random.split(key)
@@ -344,14 +349,19 @@ class TrackingEnv(Environment):
         data = self._sim_step(model, data, state, action)
         next_state = state.replace(data=data, step=state.step + 1, last_act=action)
         frame = self._frame(next_state)
+        ref_motion = self.motion[frame]
+        robot_motion = self._data_to_robot_motion(data)
+        reanchored_motion = reanchor(ref_motion, robot_motion)
 
-        reasons = self._failures(next_state, frame)
+        reasons = self._failures(data, ref_motion, robot_motion, reanchored_motion)
         terminated = jnp.any(jnp.stack(list(reasons.values())))
-        terms = self._reward_terms(next_state, frame, action, state.last_act)
+        terms = self._reward_terms(
+            ref_motion, robot_motion, reanchored_motion, action, state.last_act
+        )
         reward = jnp.nan_to_num(sum(terms.values()) * self.cfg.ctrl_dt)
         reward = jnp.clip(reward, -self.cfg.reward_clip, self.cfg.reward_clip)
         truncated = (next_state.step >= self.cfg.episode_length) | (
-            frame >= self.num_frames - 1
+            frame >= self.motion.num_frames - 1
         )
         next_state = next_state.replace(
             sampler_failure_ema=self.sampler.update(
@@ -362,13 +372,16 @@ class TrackingEnv(Environment):
         info = {f"reward/{k}": v for k, v in terms.items()}
         info |= {f"termination/{k}": v.astype(jnp.float32) for k, v in reasons.items()}
         info |= {
-            f"tracking/{k}": v for k, v in self._metrics(next_state, frame).items()
+            f"tracking/{k}": v
+            for k, v in self._metrics(
+                ref_motion, robot_motion, reanchored_motion
+            ).items()
         }
         info |= {
             f"sampler/{k}": v
             for k, v in self.sampler.metrics(next_state.sampler_failure_ema).items()
         }
-        obs = self._get_obs(next_state, frame, obs_key)
+        obs = self._get_obs(next_state, ref_motion, robot_motion, obs_key)
         return obs, next_state, reward, terminated, truncated, info
 
     def _sim_step(self, model, data, state: TrackingState, action) -> mjx.Data:
@@ -384,23 +397,31 @@ class TrackingEnv(Environment):
         data, _ = jax.lax.scan(substep, data, jnp.arange(self.n_substeps))
         return mjx.forward(model, data)  # refresh xpos, sensors, ... for the obs
 
-    def _get_obs(self, state: TrackingState, frame, key) -> Observation:
+    def _get_obs(
+        self,
+        state: TrackingState,
+        ref_motion: Motion,
+        robot_motion: Motion,
+        key: jax.Array,
+    ) -> Observation:
         cfg, data = self.cfg, state.data
-        body_pos_w, body_quat_w = data.xpos[self.body_ids], data.xquat[self.body_ids]
-        anchor_pos, anchor_quat = body_pos_w[g1.ANCHOR_IDX], body_quat_w[g1.ANCHOR_IDX]
+        anchor = g1.ANCHOR_IDX
+        anchor_pos, anchor_quat = (
+            robot_motion.body_pos_w[anchor],
+            robot_motion.body_quat_w[anchor],
+        )
         ang_vel = data.sensordata[self.gyro_adr : self.gyro_adr + 3]
         lin_vel = data.sensordata[self.linvel_adr : self.linvel_adr + 3]
-        joint_pos = data.qpos[7:] - self.default_pose
-        joint_vel = data.qvel[6:]
-        anchor_ori = anchor_orientation_6d(self.motion, frame, anchor_quat)
+        joint_pos = robot_motion.joint_pos - self.default_pose
+        joint_vel = robot_motion.joint_vel
+        anchor_ori = anchor_orientation_6d(ref_motion, anchor_quat)
 
         def noisy(x, scale, k):
             return x + jax.random.uniform(k, x.shape, minval=-scale, maxval=scale)
 
         k = jax.random.split(key, 4)
         actor = actor_observation(
-            self.motion,
-            frame,
+            ref_motion,
             noisy(anchor_ori, cfg.noise_anchor_ori, k[0]),
             noisy(ang_vel, cfg.noise_base_ang_vel, k[1]),
             # The actor reads biased encoders; the critic the true joint positions
@@ -413,19 +434,19 @@ class TrackingEnv(Environment):
         anchor_pos_b, _ = mu.subtract_frame_transforms(
             anchor_pos,
             anchor_quat,
-            self.motion.body_pos_w[frame, g1.ANCHOR_IDX],
-            self.motion.body_quat_w[frame, g1.ANCHOR_IDX],
+            ref_motion.body_pos_w[anchor],
+            ref_motion.body_quat_w[anchor],
         )
         body_pos_b, body_quat_b = mu.subtract_frame_transforms(
-            jnp.broadcast_to(anchor_pos, body_pos_w.shape),
-            jnp.broadcast_to(anchor_quat, body_quat_w.shape),
-            body_pos_w,
-            body_quat_w,
+            jnp.broadcast_to(anchor_pos, robot_motion.body_pos_w.shape),
+            jnp.broadcast_to(anchor_quat, robot_motion.body_quat_w.shape),
+            robot_motion.body_pos_w,
+            robot_motion.body_quat_w,
         )
         critic = jnp.concatenate(
             [
-                self.motion.joint_pos[frame],
-                self.motion.joint_vel[frame],
+                ref_motion.joint_pos,
+                ref_motion.joint_vel,
                 anchor_pos_b,
                 anchor_ori,
                 body_pos_b.reshape(-1),
@@ -445,50 +466,51 @@ class TrackingEnv(Environment):
 
         return Observation(actor=clean(actor), critic=clean(critic))
 
-    def _reward_terms(self, state: TrackingState, frame, action, prev_action) -> dict:
-        cfg, data, motion = self.cfg, state.data, self.motion
-        body_pos, body_quat = data.xpos[self.body_ids], data.xquat[self.body_ids]
-        anchor_pos, anchor_quat = body_pos[g1.ANCHOR_IDX], body_quat[g1.ANCHOR_IDX]
-        ref_anchor_pos = motion.body_pos_w[frame, g1.ANCHOR_IDX]
-        ref_anchor_quat = motion.body_quat_w[frame, g1.ANCHOR_IDX]
-        target_pos, target_quat = anchored_body_poses(
-            motion, frame, anchor_pos, anchor_quat
-        )
-        lin_vel, ang_vel = body_vel_w(data, self.body_ids, self.body_rootid)
-
-        qpos = data.qpos[7:]
+    def _reward_terms(
+        self,
+        ref_motion: Motion,
+        robot_motion: Motion,
+        reanchored_motion: Motion,
+        action: jax.Array,
+        prev_action: jax.Array,
+    ) -> dict[str, jax.Array]:
+        cfg, anchor = self.cfg, g1.ANCHOR_IDX
         joint_limit = jnp.sum(
-            jnp.clip(self.soft_lowers - qpos, min=0.0)
-            + jnp.clip(qpos - self.soft_uppers, min=0.0)
+            jnp.clip(self.soft_lowers - robot_motion.joint_pos, min=0.0)
+            + jnp.clip(robot_motion.joint_pos - self.soft_uppers, min=0.0)
         )
         return {
             "root_pos": exp_reward(
-                sq_dist(ref_anchor_pos, anchor_pos),
+                sq_dist(ref_motion.body_pos_w[anchor], robot_motion.body_pos_w[anchor]),
                 cfg.w_root_pos,
                 cfg.std_root_pos,
             ),
             "root_ori": exp_reward(
-                sq_ori_err(ref_anchor_quat, anchor_quat),
+                sq_ori_err(
+                    ref_motion.body_quat_w[anchor], robot_motion.body_quat_w[anchor]
+                ),
                 cfg.w_root_ori,
                 cfg.std_root_ori,
             ),
             "body_pos": exp_reward(
-                sq_dist(target_pos, body_pos),
+                sq_dist(reanchored_motion.body_pos_w, robot_motion.body_pos_w),
                 cfg.w_body_pos,
                 cfg.std_body_pos,
             ),
             "body_ori": exp_reward(
-                sq_ori_err(target_quat, body_quat),
+                sq_ori_err(reanchored_motion.body_quat_w, robot_motion.body_quat_w),
                 cfg.w_body_ori,
                 cfg.std_body_ori,
             ),
+            # World-frame velocities, not reanchored (as in BeyondMimic)
+            # TODO: decide on changing this?
             "body_lin_vel": exp_reward(
-                sq_dist(motion.body_lin_vel_w[frame], lin_vel),
+                sq_dist(ref_motion.body_lin_vel_w, robot_motion.body_lin_vel_w),
                 cfg.w_body_lin_vel,
                 cfg.std_body_lin_vel,
             ),
             "body_ang_vel": exp_reward(
-                sq_dist(motion.body_ang_vel_w[frame], ang_vel),
+                sq_dist(ref_motion.body_ang_vel_w, robot_motion.body_ang_vel_w),
                 cfg.w_body_ang_vel,
                 cfg.std_body_ang_vel,
             ),
@@ -496,42 +518,53 @@ class TrackingEnv(Environment):
             "joint_limit": cfg.w_joint_limit * joint_limit,
         }
 
-    def _failures(self, state: TrackingState, frame) -> dict[str, jax.Array]:
-        cfg, data, motion = self.cfg, state.data, self.motion
-        anchor = g1.ANCHOR_IDX
-        ee = np.array(g1.EE_IDX)
-        body_pos, body_quat = data.xpos[self.body_ids], data.xquat[self.body_ids]
-        ref_anchor_pos = motion.body_pos_w[frame, anchor]
-        ref_anchor_quat = motion.body_quat_w[frame, anchor]
-        target_pos, _ = anchored_body_poses(
-            motion, frame, body_pos[anchor], body_quat[anchor]
-        )
+    def _failures(
+        self,
+        data: mjx.Data,
+        ref_motion: Motion,
+        robot_motion: Motion,
+        reanchored_motion: Motion,
+    ) -> dict[str, jax.Array]:
+        cfg, anchor, ee = self.cfg, g1.ANCHOR_IDX, np.array(g1.EE_IDX)
         gravity = jnp.array([0.0, 0.0, -1.0])
         ori_error = (
-            mu.quat_apply_inverse(ref_anchor_quat, gravity)[2]
-            - mu.quat_apply_inverse(body_quat[anchor], gravity)[2]
+            mu.quat_apply_inverse(ref_motion.body_quat_w[anchor], gravity)[2]
+            - mu.quat_apply_inverse(robot_motion.body_quat_w[anchor], gravity)[2]
         )
         return {
-            "bad_anchor_pos": jnp.abs(ref_anchor_pos[2] - body_pos[anchor, 2])
+            "bad_anchor_pos": jnp.abs(
+                ref_motion.body_pos_w[anchor, 2] - robot_motion.body_pos_w[anchor, 2]
+            )
             > cfg.anchor_pos_threshold,
             "bad_anchor_ori": jnp.abs(ori_error) > cfg.anchor_ori_threshold,
             "bad_ee_pos": jnp.any(
-                jnp.abs(target_pos[ee, 2] - body_pos[ee, 2]) > cfg.ee_body_pos_threshold
+                jnp.abs(
+                    reanchored_motion.body_pos_w[ee, 2] - robot_motion.body_pos_w[ee, 2]
+                )
+                > cfg.ee_body_pos_threshold
             ),
             "nan": jnp.isnan(data.qpos).any() | jnp.isnan(data.qvel).any(),
         }
 
-    def _metrics(self, state: TrackingState, frame) -> dict[str, jax.Array]:
-        data, motion = state.data, self.motion
+    def _metrics(
+        self,
+        ref_motion: Motion,
+        robot_motion: Motion,
+        reanchored_motion: Motion,
+    ) -> dict[str, jax.Array]:
         anchor = g1.ANCHOR_IDX
-        body_pos, body_quat = data.xpos[self.body_ids], data.xquat[self.body_ids]
-        target_pos, target_quat = anchored_body_poses(
-            motion, frame, body_pos[anchor], body_quat[anchor]
-        )
         return {
-            "error_body_pos": jnp.mean(jnp.linalg.norm(target_pos - body_pos, axis=-1)),
-            "error_body_ori": jnp.mean(mu.quat_error_magnitude(target_quat, body_quat)),
+            "error_body_pos": jnp.mean(
+                jnp.linalg.norm(
+                    reanchored_motion.body_pos_w - robot_motion.body_pos_w, axis=-1
+                )
+            ),
+            "error_body_ori": jnp.mean(
+                mu.quat_error_magnitude(
+                    reanchored_motion.body_quat_w, robot_motion.body_quat_w
+                )
+            ),
             "error_anchor_pos": jnp.linalg.norm(
-                motion.body_pos_w[frame, anchor] - body_pos[anchor]
+                ref_motion.body_pos_w[anchor] - robot_motion.body_pos_w[anchor]
             ),
         }
