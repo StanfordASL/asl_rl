@@ -25,7 +25,7 @@ from asl_rl.env import (
 )
 from asl_rl.model import ActorCritic
 from asl_rl.normalizer import Normalizer
-from asl_rl.utils import replicate_attrs, tree_to_float32
+from asl_rl.utils import tree_to_float32
 
 
 class EpisodeStats(NamedTuple):
@@ -71,7 +71,6 @@ class OnPolicyRunner:
         self.cfg = cfg
         self.log_dir = str(log_dir)
         self.logger = logger
-        self.env = env
 
         # Set up sharding (even applies for a single device)
         available_devices = jax.local_devices()
@@ -85,9 +84,9 @@ class OnPolicyRunner:
         self.sharded = NamedSharding(mesh, P(DEVICE_AXIS))
         self.replicated = NamedSharding(mesh, P())
 
-        # Handle replications
-        replicate_attrs(env, self.replicated)
-        self.env_ctx = jax.device_put(env.context(), self.replicated)
+        # The env is a pytree: replicate its array data across the mesh once,
+        # then pass it to the jitted functions as an (undonated) argument
+        self.env = jax.device_put(env, self.replicated)
 
         # Seed / keys
         self.key = jax.random.PRNGKey(self.cfg.seed)
@@ -95,9 +94,9 @@ class OnPolicyRunner:
         # Jitted + sharded reset and step functions
         self._jit_reset = jax.jit(
             jax.shard_map(
-                self._vectorized_reset,
+                _vectorized_reset,
                 mesh=mesh,
-                in_specs=(P(DEVICE_AXIS), P()),
+                in_specs=(P(), P(DEVICE_AXIS)),
                 out_specs=P(DEVICE_AXIS),
                 check_vma=False,  # TODO: Check if needed (MJX-Warp)
             )
@@ -106,12 +105,12 @@ class OnPolicyRunner:
             jax.shard_map(
                 self._update_step,
                 mesh=mesh,
-                in_specs=(RUNNER_STATE_PARTITION_SPECS, P()),
+                in_specs=(P(), RUNNER_STATE_PARTITION_SPECS),
                 out_specs=(RUNNER_STATE_PARTITION_SPECS, P()),
                 check_vma=False,  # TODO: Check if needed (MJX-Warp)
             ),
             # Allow XLA to reuse the runner state buffers in place
-            donate_argnums=0,
+            donate_argnums=1,
         )
 
         # Probe the observation structure with a dummy reset
@@ -119,7 +118,7 @@ class OnPolicyRunner:
         probe_keys = jax.device_put(
             jax.random.split(probe_key, self.cfg.num_envs), self.sharded
         )
-        batch_obs, _ = jax.eval_shape(self._jit_reset, probe_keys, self.env_ctx)
+        batch_obs, _ = jax.eval_shape(self._jit_reset, self.env, probe_keys)
         obs_template = jax.tree.map(
             lambda x: jnp.zeros(x.shape[1:], x.dtype), batch_obs
         )
@@ -157,25 +156,7 @@ class OnPolicyRunner:
             "network": network.to_dict() if type(network) is ActorCritic else None,
         }
 
-    def _vectorized_reset(self, keys: jax.Array, ctx=None) -> tuple[Observation, State]:
-        vmap_reset = jax.vmap(self.env.reset, in_axes=(0, None), axis_name=ENV_AXIS)
-        obs, state = vmap_reset(keys, ctx)
-        return tree_to_float32(obs), state
-
-    def _vectorized_step(
-        self, keys: jax.Array, state: State, action: jax.Array, ctx=None
-    ) -> tuple[Observation, State, jax.Array, jax.Array, jax.Array, dict[str, Any]]:
-        def step(key, state, action, ctx):
-            return step_with_autoreset(self.env, key, state, action, ctx)
-
-        vmap_step = jax.vmap(step, in_axes=(0, 0, 0, None), axis_name=ENV_AXIS)
-        obs, state, reward, terminated, truncated, info = vmap_step(
-            keys, state, action, ctx
-        )
-        obs, reward = tree_to_float32((obs, reward))
-        return obs, state, reward, terminated, truncated, info
-
-    def _update_step(self, runner_state: RunnerState, ctx):
+    def _update_step(self, env: Environment, runner_state: RunnerState):
         next_key, local_key = jax.random.split(runner_state.key)
         # Maintain randomness across devices even though the key is replicated
         local_key = jax.random.fold_in(local_key, jax.lax.axis_index(DEVICE_AXIS))
@@ -184,7 +165,7 @@ class OnPolicyRunner:
         # Collect rollout trajectory
         (next_env_state, next_obs, next_episode_stats), rollout, cumulative_stats = (
             _collect_rollout(
-                self._vectorized_step,
+                env,
                 runner_state.train_state,
                 runner_state.normalizer,
                 runner_state.env_state,
@@ -193,7 +174,6 @@ class OnPolicyRunner:
                 rollout_key,
                 num_steps=self.cfg.num_steps_per_env,
                 num_envs=self.cfg.num_envs_per_device,
-                ctx=ctx,
             )
         )
 
@@ -205,8 +185,8 @@ class OnPolicyRunner:
             next_obs,
             update_key,
             self.cfg,
-            mirror_observation_fn=self.env.mirror_observation,
-            mirror_action_fn=self.env.mirror_action,
+            mirror_observation_fn=env.mirror_observation,
+            mirror_action_fn=env.mirror_action,
         )
         all_metrics = _compute_metrics(rollout, cumulative_stats, update_metrics)
 
@@ -225,7 +205,7 @@ class OnPolicyRunner:
         reset_keys = jax.device_put(
             jax.random.split(reset_key, self.cfg.num_envs), self.sharded
         )
-        obs, env_state = self._jit_reset(reset_keys, self.env_ctx)
+        obs, env_state = self._jit_reset(self.env, reset_keys)
         episode_stats = jax.device_put(
             EpisodeStats.create(self.cfg.num_envs), self.sharded
         )
@@ -251,9 +231,7 @@ class OnPolicyRunner:
 
         print("Compiling training loop...")
         start_compile = time.time()
-        compiled_update = self._jit_update_step.lower(
-            runner_state, self.env_ctx
-        ).compile()
+        compiled_update = self._jit_update_step.lower(self.env, runner_state).compile()
         compile_time = time.time() - start_compile
         print(f"Compilation finished in {compile_time:.2f} seconds.")
 
@@ -268,7 +246,7 @@ class OnPolicyRunner:
         interval_start = time.time()
         iters_since_log = 0
         for iteration in range(first_iteration, last_iteration + 1):
-            runner_state, metrics = compiled_update(runner_state, self.env_ctx)
+            runner_state, metrics = compiled_update(self.env, runner_state)
             iters_since_log += 1
 
             should_save = self._is_save_iteration(iteration)
@@ -366,7 +344,7 @@ class OnPolicyRunner:
 
 
 def _collect_rollout(
-    step_fn: Any,  # vectorized, auto-resetting env step
+    env: Environment,
     train_state: TrainState,
     normalizer: Normalizer,
     env_state: Any,
@@ -375,7 +353,6 @@ def _collect_rollout(
     key: jax.Array,
     num_steps: int,
     num_envs: int,
-    ctx: Any,
 ) -> tuple[tuple[Any, Observation, EpisodeStats], ppo.Transition, EpisodeStats]:
 
     def _env_step(carry, step_key):
@@ -387,8 +364,8 @@ def _collect_rollout(
 
         # Environment step
         keys_step = jax.random.split(env_key, num_envs)
-        next_obs, next_env_state, reward, terminated, truncated, info = step_fn(
-            keys_step, env_state, policy_output.action, ctx
+        next_obs, next_env_state, reward, terminated, truncated, info = (
+            _vectorized_step(env, keys_step, env_state, policy_output.action)
         )
 
         # Running stats for the episode, and zero out envs that reset
@@ -415,6 +392,24 @@ def _collect_rollout(
     carry = (env_state, obs, episode_stats)
     final_carry, (rollout, cumulative_stats) = jax.lax.scan(_env_step, carry, step_keys)
     return final_carry, rollout, cumulative_stats
+
+
+def _vectorized_reset(env: Environment, keys: jax.Array) -> tuple[Observation, State]:
+    vmap_reset = jax.vmap(env.reset, axis_name=ENV_AXIS)
+    obs, state = vmap_reset(keys)
+    return tree_to_float32(obs), state
+
+
+def _vectorized_step(
+    env: Environment, keys: jax.Array, state: State, action: jax.Array
+) -> tuple[Observation, State, jax.Array, jax.Array, jax.Array, dict[str, Any]]:
+    def step(key, state, action):
+        return step_with_autoreset(env, key, state, action)
+
+    vmap_step = jax.vmap(step, axis_name=ENV_AXIS)
+    obs, state, reward, terminated, truncated, info = vmap_step(keys, state, action)
+    obs, reward = tree_to_float32((obs, reward))
+    return obs, state, reward, terminated, truncated, info
 
 
 def _compute_metrics(

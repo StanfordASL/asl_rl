@@ -33,7 +33,7 @@ class CartpoleEnv(Environment):
         self.total_mass = self.pole_mass + self.cart_mass
         self.pole_mass_x_halflength = self.pole_mass * self.pole_halflength
 
-    def reset(self, key: jax.Array, ctx=None) -> tuple[Observation, CartpoleState]:
+    def reset(self, key: jax.Array) -> tuple[Observation, CartpoleState]:
         key_q, key_v = jax.random.split(key)
         q = jax.random.uniform(
             key_q,
@@ -50,7 +50,7 @@ class CartpoleEnv(Environment):
         return self._get_obs(state), state
 
     def step(
-        self, key: jax.Array, state: CartpoleState, action: jax.Array, ctx=None
+        self, key: jax.Array, state: CartpoleState, action: jax.Array
     ) -> tuple[jax.Array, CartpoleState, float, bool, bool, dict[str, Any]]:
         action = jnp.clip(action, -1.0, 1.0)
 

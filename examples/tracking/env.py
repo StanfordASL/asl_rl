@@ -174,10 +174,10 @@ class TrackingEnv(Environment):
             body_ang_vel_w=cvel[:, :3],
         )
 
-    def reset(self, key: jax.Array, ctx=None) -> tuple[Observation, TrackingState]:
+    def reset(self, key: jax.Array) -> tuple[Observation, TrackingState]:
         return self._reset(key, self.sampler.init())
 
-    def reset_from(self, key: jax.Array, state: TrackingState, ctx=None):
+    def reset_from(self, key: jax.Array, state: TrackingState):
         # Carry the start-frame failure statistics into the next episode
         return self._reset(key, state.sampler_failure_ema)
 
@@ -216,7 +216,7 @@ class TrackingEnv(Environment):
         )
         return self._get_obs(state, obs_key), state
 
-    def step(self, key: jax.Array, state: TrackingState, action: jax.Array, ctx=None):
+    def step(self, key: jax.Array, state: TrackingState, action: jax.Array):
         push_key, obs_key = jax.random.split(key)
         model = self.randomizer.randomize_model(self.mjx_model, state.dr_params)
         data = push(
