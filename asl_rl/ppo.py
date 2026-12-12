@@ -86,8 +86,8 @@ def calculate_gae(
         step_data,
         reverse=True,
     )
-    returns = advantages + values
-    return advantages, returns
+    value_targets = advantages + values
+    return advantages, value_targets
 
 
 # Diagonal Gaussian policy
@@ -318,7 +318,7 @@ def update(
     _, _, last_val = train_state.apply_fn(
         {"params": train_state.params}, norm_next_obs.actor, norm_next_obs.critic
     )
-    advantages, targets = calculate_gae(
+    advantages, value_targets = calculate_gae(
         rewards=rollout.reward,
         values=rollout.policy_output.value,
         terminated=rollout.terminated,
@@ -338,7 +338,7 @@ def update(
         norm_obs=normalizer.normalize(rollout.obs),
         policy_output=rollout.policy_output,
         norm_advantage=normalize_advantages(advantages),
-        value_target=targets,
+        value_target=value_targets,
         norm_mirror_obs=norm_mirror_obs,
     )
     new_train_state, minibatch_metrics = _sgd_update(
