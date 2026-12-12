@@ -411,21 +411,27 @@ class TrackingEnv(Environment):
         )
         ang_vel = data.sensordata[self.gyro_adr : self.gyro_adr + 3]
         lin_vel = data.sensordata[self.linvel_adr : self.linvel_adr + 3]
-        joint_pos = robot_motion.joint_pos - self.default_pose
+        joint_pos_rel = robot_motion.joint_pos - self.default_pose
         joint_vel = robot_motion.joint_vel
         anchor_ori = anchor_orientation_6d(ref_motion, anchor_quat)
 
-        def noisy(x, scale, k):
-            return x + jax.random.uniform(k, x.shape, minval=-scale, maxval=scale)
+        def noisy(x, scale, noise_key):
+            return x + jax.random.uniform(
+                noise_key, x.shape, minval=-scale, maxval=scale
+            )
 
-        k = jax.random.split(key, 4)
+        keys = jax.random.split(key, 4)
         actor = actor_observation(
             ref_motion,
-            noisy(anchor_ori, cfg.noise_anchor_ori, k[0]),
-            noisy(ang_vel, cfg.noise_base_ang_vel, k[1]),
+            noisy(anchor_ori, cfg.noise_anchor_ori, keys[0]),
+            noisy(ang_vel, cfg.noise_base_ang_vel, keys[1]),
             # The actor reads biased encoders; the critic the true joint positions
-            noisy(joint_pos + state.dr_params.encoder_bias, cfg.noise_joint_pos, k[2]),
-            noisy(joint_vel, cfg.noise_joint_vel, k[3]),
+            noisy(
+                joint_pos_rel + state.dr_params.encoder_bias,
+                cfg.noise_joint_pos,
+                keys[2],
+            ),
+            noisy(joint_vel, cfg.noise_joint_vel, keys[3]),
             state.last_act,
         )
 
@@ -452,7 +458,7 @@ class TrackingEnv(Environment):
                 mu.matrix_from_quat(body_quat_b)[..., :2].reshape(-1),
                 lin_vel,
                 ang_vel,
-                joint_pos,
+                joint_pos_rel,
                 joint_vel,
                 state.last_act,
             ]
