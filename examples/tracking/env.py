@@ -572,5 +572,4 @@ def sq_ori_err(q1: jax.Array, q2: jax.Array) -> jax.Array:
 
 
 def exp_reward(err: jax.Array, weight: float, std: float) -> jax.Array:
-    """weight * exp(-mean(err) / std^2); err is a squared error."""
     return weight * jnp.exp(-jnp.mean(err) / std**2)
