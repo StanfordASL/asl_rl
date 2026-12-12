@@ -31,34 +31,8 @@ class MJWarpCartpoleEnv(Environment):
         self.decimation = 5  # 20 Hz control
         self.max_steps = 1000  # 50 sec
 
-        self.randomize_episode_phase = True
-
-    # Note: the reset logic is somewhat complicated, but this is just so that we
-    # can randomize the initial episode phase to avoid lockstep. For most examples,
-    # you can just define a single reset()
-
     def reset(
         self, key: jax.Array, ctx=None
-    ) -> tuple[Observation, MJWarpCartpoleState]:
-        key, phase_key = jax.random.split(key)
-        if self.randomize_episode_phase:
-            # Stagger initial episode phase
-            init_step = jax.random.randint(
-                phase_key, (), 0, self.max_steps, dtype=jnp.int32
-            )
-        else:
-            init_step = jnp.array(0, dtype=jnp.int32)
-        return self._reset(key, init_step)
-
-    def reset_from(
-        self, key: jax.Array, state: MJWarpCartpoleState, ctx=None
-    ) -> tuple[Observation, MJWarpCartpoleState]:
-        # At an episode boundary: start a full-length episode from step 0
-        del state
-        return self._reset(key, jnp.array(0, dtype=jnp.int32))
-
-    def _reset(
-        self, key: jax.Array, init_step: jax.Array
     ) -> tuple[Observation, MJWarpCartpoleState]:
         key_q, key_v = jax.random.split(key)
         q = jax.random.uniform(
@@ -77,7 +51,8 @@ class MJWarpCartpoleEnv(Environment):
 
         data = self.data_template.replace(qpos=q, qvel=v)
         state = MJWarpCartpoleState(
-            data=mjx.forward(self.mjx_model, data), time=init_step
+            data=mjx.forward(self.mjx_model, data),
+            time=jnp.array(0, dtype=jnp.int32),
         )
         return self._get_obs(state), state
 
