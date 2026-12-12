@@ -49,7 +49,7 @@ class Batch(NamedTuple):
     policy_output: PolicyOutput  # pre-update policy
     # From GAE
     norm_advantage: jax.Array  # normalized advantage
-    target: jax.Array  # value target (returns)
+    value_target: jax.Array  # value target (returns)
     # For the symmetry loss: normalize(mirror_observation_fn(obs)). None if disabled
     norm_mirror_obs: Observation | None = None
 
@@ -169,11 +169,11 @@ def loss_fn(
         value_pred_clipped = old_output.value + jnp.clip(
             new_value - old_output.value, -cfg.clip_param, cfg.clip_param
         )
-        value_losses = jnp.square(new_value - batch.target)
-        value_losses_clipped = jnp.square(value_pred_clipped - batch.target)
+        value_losses = jnp.square(new_value - batch.value_target)
+        value_losses_clipped = jnp.square(value_pred_clipped - batch.value_target)
         value_loss = jnp.maximum(value_losses, value_losses_clipped).mean()
     else:
-        value_loss = jnp.square(new_value - batch.target).mean()
+        value_loss = jnp.square(new_value - batch.value_target).mean()
 
     # KL from the rollout policy, for the adaptive learning rate and logging
     kl = jnp.mean(gaussian_kl(old_output.mean, old_output.std, new_mean, new_std))
@@ -259,7 +259,7 @@ def _sgd_update(
     mirror_action_fn: Callable | None = None,
 ) -> tuple[TrainState, dict[str, jax.Array]]:
     # Flatten (num_steps, num_envs, *) into a single batch axis
-    batch_size = batch.target.shape[0] * batch.target.shape[1]
+    batch_size = batch.value_target.shape[0] * batch.value_target.shape[1]
     flat_batch = jax.tree.map(lambda x: x.reshape(batch_size, *x.shape[2:]), batch)
 
     def _update_epoch(train_state, perm_key):
@@ -338,7 +338,7 @@ def update(
         norm_obs=normalizer.normalize(rollout.obs),
         policy_output=rollout.policy_output,
         norm_advantage=normalize_advantages(advantages),
-        target=targets,
+        value_target=targets,
         norm_mirror_obs=norm_mirror_obs,
     )
     new_train_state, minibatch_metrics = _sgd_update(
