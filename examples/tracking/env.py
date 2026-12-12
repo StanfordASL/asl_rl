@@ -225,32 +225,32 @@ class TrackingEnv(Environment):
         njmax: int = 256,
     ):
         self.cfg = cfg
-        m = mujoco.MjModel.from_xml_path(str(g1.SCENE_XML))
-        m.opt.timestep = cfg.sim_dt
-        self.mjx_model = mjx.put_model(m, impl="warp")
+        model = mujoco.MjModel.from_xml_path(str(g1.SCENE_XML))
+        model.opt.timestep = cfg.sim_dt
+        self.mjx_model = mjx.put_model(model, impl="warp")
         # Data buffers are allocated once and only their state fields are
         # overwritten on reset (allocating inside the traced reset leaks memory)
         self.data_template = mjx.make_data(
-            m,
+            model,
             impl="warp",
             naconmax=nconmax * num_envs_per_device,
             njmax=njmax,
         )
         self.n_substeps = round(cfg.ctrl_dt / cfg.sim_dt)
-        self.nu = m.nu
+        self.nu = model.nu
 
-        self.default_pose = jnp.array(m.keyframe("home").qpos[7:])
+        self.default_pose = jnp.array(model.keyframe("home").qpos[7:])
         self.action_scale = jnp.array(g1.ACTION_SCALE)
         self.soft_lowers, self.soft_uppers = soft_joint_limits(
-            m, cfg.soft_joint_pos_limit_factor
+            model, cfg.soft_joint_pos_limit_factor
         )
 
-        self.body_ids = np.array([m.body(n).id for n in g1.TRACKED_BODY_NAMES])
-        self.body_root_ids = jnp.array(m.body_rootid[self.body_ids])
-        self.linvel_adr = int(m.sensor(g1.LOCAL_LINVEL_SENSOR).adr[0])
-        self.gyro_adr = int(m.sensor(g1.GYRO_SENSOR).adr[0])
+        self.body_ids = np.array([model.body(n).id for n in g1.TRACKED_BODY_NAMES])
+        self.body_root_ids = jnp.array(model.body_rootid[self.body_ids])
+        self.linvel_adr = int(model.sensor(g1.LOCAL_LINVEL_SENSOR).adr[0])
+        self.gyro_adr = int(model.sensor(g1.GYRO_SENSOR).adr[0])
 
-        self.motion = Motion.load(cfg.motion_file, m, self.body_ids)
+        self.motion = Motion.load(cfg.motion_file, model, self.body_ids)
         self.sampler = AdaptiveSampler(
             num_frames=self.motion.num_frames,
             num_bins=self.motion.num_frames // round(1 / cfg.ctrl_dt) + 1,
@@ -262,8 +262,8 @@ class TrackingEnv(Environment):
         )
         self.randomizer = DomainRandomizer(
             nu=self.nu,
-            torso_body_id=m.body(g1.COM_RANDOMIZATION_BODY).id,
-            foot_geom_ids=tuple(m.geom(n).id for n in g1.FOOT_GEOM_NAMES),
+            torso_body_id=model.body(g1.COM_RANDOMIZATION_BODY).id,
+            foot_geom_ids=tuple(model.geom(n).id for n in g1.FOOT_GEOM_NAMES),
             com_offset_half=cfg.dr_com_offset_half,
             foot_friction_range=cfg.dr_foot_friction_range,
             encoder_bias_range=cfg.dr_encoder_bias_range,
