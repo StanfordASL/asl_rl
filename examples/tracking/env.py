@@ -84,126 +84,6 @@ class TrackingConfig:
     reward_clip: float = 100.0
 
 
-def reanchor(ref_motion: Motion, robot_motion: Motion) -> Motion:
-    """The reference motion, moved to the robot's anchor xy position and yaw"""
-    anchor = g1.ANCHOR_IDX
-    ref_anchor_pos = ref_motion.body_pos_w[anchor]
-    ref_anchor_quat = ref_motion.body_quat_w[anchor]
-    delta_pos = robot_motion.body_pos_w[anchor].at[2].set(ref_anchor_pos[2])
-    delta_ori = mu.yaw_quat(
-        mu.quat_mul(robot_motion.body_quat_w[anchor], mu.quat_inv(ref_anchor_quat))
-    )
-    delta_ori = jnp.broadcast_to(delta_ori, ref_motion.body_quat_w.shape)
-    return ref_motion.replace(
-        body_pos_w=delta_pos
-        + mu.quat_apply(delta_ori, ref_motion.body_pos_w - ref_anchor_pos),
-        body_quat_w=mu.quat_mul(delta_ori, ref_motion.body_quat_w),
-        body_lin_vel_w=mu.quat_apply(delta_ori, ref_motion.body_lin_vel_w),
-        body_ang_vel_w=mu.quat_apply(delta_ori, ref_motion.body_ang_vel_w),
-    )
-
-
-# TODO: decide if this should take in a yaw-invariant orientation?
-# TODO: This is just a concatenate wrapper, decide if necessary. It
-# does help enforce the right order, I suppose
-def actor_observation(
-    ref_joint_pos: jax.Array,
-    ref_joint_vel: jax.Array,
-    anchor_ori_6d: jax.Array,
-    base_ang_vel: jax.Array,
-    joint_pos: jax.Array,
-    joint_vel: jax.Array,
-    last_action: jax.Array,
-) -> jax.Array:
-    return jnp.concatenate(
-        [
-            ref_joint_pos,
-            ref_joint_vel,
-            anchor_ori_6d,
-            base_ang_vel,
-            joint_pos,
-            joint_vel,
-            last_action,
-        ]
-    )
-
-
-def anchor_orientation_6d(
-    ref_motion: Motion, robot_anchor_quat: jax.Array
-) -> jax.Array:
-    ref_quat = ref_motion.body_quat_w[g1.ANCHOR_IDX]
-    relative = mu.quat_mul(mu.quat_inv(robot_anchor_quat), ref_quat)
-    return mu.matrix_from_quat(relative)[..., :2].reshape(-1)
-
-
-def reference_state(
-    ref_motion: Motion,
-    cfg: TrackingConfig,
-    joint_lowers: jax.Array,
-    joint_uppers: jax.Array,
-    key: jax.Array | None = None,
-) -> tuple[jax.Array, jax.Array]:
-    """(qpos, qvel) matching a reference instant. With `key`, adds RSI noise"""
-    joint_pos = ref_motion.joint_pos
-    pose_noise = jnp.zeros(6)
-    vel_noise = jnp.zeros(6)
-    joint_noise = jnp.zeros_like(joint_pos)
-    if key is not None:  # Sample noise to add
-        pose_key, vel_key, joint_key = jax.random.split(key, 3)
-        pose_range, vel_range = jnp.array(cfg.rsi_pose), jnp.array(cfg.rsi_vel)
-        pose_noise = jax.random.uniform(
-            pose_key, (6,), minval=-pose_range, maxval=pose_range
-        )
-        vel_noise = jax.random.uniform(
-            vel_key, (6,), minval=-vel_range, maxval=vel_range
-        )
-        joint_noise = jax.random.uniform(
-            joint_key,
-            joint_pos.shape,
-            minval=-cfg.rsi_joint_pos,
-            maxval=cfg.rsi_joint_pos,
-        )
-    root_pos = ref_motion.body_pos_w[0] + pose_noise[:3]
-    root_quat = mu.quat_mul(
-        mu.quat_from_euler_xyz(pose_noise[3], pose_noise[4], pose_noise[5]),
-        ref_motion.body_quat_w[0],
-    )
-    lin_vel = ref_motion.body_lin_vel_w[0] + vel_noise[:3]
-    ang_vel = ref_motion.body_ang_vel_w[0] + vel_noise[3:]
-    joint_pos = jnp.clip(joint_pos + joint_noise, joint_lowers, joint_uppers)
-    qpos = jnp.concatenate([root_pos, root_quat, joint_pos])
-    # Free-joint angular velocity is in the body frame
-    ang_vel_b = mu.quat_apply_inverse(root_quat, ang_vel)
-    return qpos, jnp.concatenate([lin_vel, ang_vel_b, ref_motion.joint_vel])
-
-
-def push(data: mjx.Data, step, interval, key: jax.Array, velocity) -> mjx.Data:
-    """Random base velocity kick every ``interval`` steps."""
-    limit = jnp.array(velocity)
-    kick = jax.random.uniform(key, (6,), minval=-limit, maxval=limit)
-    apply = jnp.mod(step + 1, interval) == 0
-    return data.replace(qvel=data.qvel.at[:6].add(jnp.where(apply, kick, 0.0)))
-
-
-def soft_joint_limits(m: mujoco.MjModel, factor: float) -> tuple[jax.Array, jax.Array]:
-    lowers, uppers = m.jnt_range[1:].T
-    center, half = (lowers + uppers) / 2, (uppers - lowers) / 2
-    return jnp.array(center - half * factor), jnp.array(center + half * factor)
-
-
-def sq_dist(a: jax.Array, b: jax.Array) -> jax.Array:
-    return jnp.sum(jnp.square(a - b), axis=-1)
-
-
-def sq_ori_err(q1: jax.Array, q2: jax.Array) -> jax.Array:
-    return mu.quat_error_magnitude(q1, q2) ** 2
-
-
-def exp_reward(err: jax.Array, weight: float, std: float) -> jax.Array:
-    """weight * exp(-mean(err) / std^2); err is a squared error."""
-    return weight * jnp.exp(-jnp.mean(err) / std**2)
-
-
 @struct.dataclass
 class TrackingState:
     data: mjx.Data
@@ -571,3 +451,126 @@ class TrackingEnv(Environment):
                 ref_motion.body_pos_w[anchor] - robot_motion.body_pos_w[anchor]
             ),
         }
+
+
+# Helpers #
+
+
+def reanchor(ref_motion: Motion, robot_motion: Motion) -> Motion:
+    """The reference motion, moved to the robot's anchor xy position and yaw"""
+    anchor = g1.ANCHOR_IDX
+    ref_anchor_pos = ref_motion.body_pos_w[anchor]
+    ref_anchor_quat = ref_motion.body_quat_w[anchor]
+    delta_pos = robot_motion.body_pos_w[anchor].at[2].set(ref_anchor_pos[2])
+    delta_ori = mu.yaw_quat(
+        mu.quat_mul(robot_motion.body_quat_w[anchor], mu.quat_inv(ref_anchor_quat))
+    )
+    delta_ori = jnp.broadcast_to(delta_ori, ref_motion.body_quat_w.shape)
+    return ref_motion.replace(
+        body_pos_w=delta_pos
+        + mu.quat_apply(delta_ori, ref_motion.body_pos_w - ref_anchor_pos),
+        body_quat_w=mu.quat_mul(delta_ori, ref_motion.body_quat_w),
+        body_lin_vel_w=mu.quat_apply(delta_ori, ref_motion.body_lin_vel_w),
+        body_ang_vel_w=mu.quat_apply(delta_ori, ref_motion.body_ang_vel_w),
+    )
+
+
+# TODO: decide if this should take in a yaw-invariant orientation?
+# TODO: This is just a concatenate wrapper, decide if necessary. It
+# does help enforce the right order, I suppose
+def actor_observation(
+    ref_joint_pos: jax.Array,
+    ref_joint_vel: jax.Array,
+    anchor_ori_6d: jax.Array,
+    base_ang_vel: jax.Array,
+    joint_pos: jax.Array,
+    joint_vel: jax.Array,
+    last_action: jax.Array,
+) -> jax.Array:
+    return jnp.concatenate(
+        [
+            ref_joint_pos,
+            ref_joint_vel,
+            anchor_ori_6d,
+            base_ang_vel,
+            joint_pos,
+            joint_vel,
+            last_action,
+        ]
+    )
+
+
+def anchor_orientation_6d(
+    ref_motion: Motion, robot_anchor_quat: jax.Array
+) -> jax.Array:
+    ref_quat = ref_motion.body_quat_w[g1.ANCHOR_IDX]
+    relative = mu.quat_mul(mu.quat_inv(robot_anchor_quat), ref_quat)
+    return mu.matrix_from_quat(relative)[..., :2].reshape(-1)
+
+
+def reference_state(
+    ref_motion: Motion,
+    cfg: TrackingConfig,
+    joint_lowers: jax.Array,
+    joint_uppers: jax.Array,
+    key: jax.Array | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    """(qpos, qvel) matching a reference instant. With `key`, adds RSI noise"""
+    joint_pos = ref_motion.joint_pos
+    pose_noise = jnp.zeros(6)
+    vel_noise = jnp.zeros(6)
+    joint_noise = jnp.zeros_like(joint_pos)
+    if key is not None:  # Sample noise to add
+        pose_key, vel_key, joint_key = jax.random.split(key, 3)
+        pose_range, vel_range = jnp.array(cfg.rsi_pose), jnp.array(cfg.rsi_vel)
+        pose_noise = jax.random.uniform(
+            pose_key, (6,), minval=-pose_range, maxval=pose_range
+        )
+        vel_noise = jax.random.uniform(
+            vel_key, (6,), minval=-vel_range, maxval=vel_range
+        )
+        joint_noise = jax.random.uniform(
+            joint_key,
+            joint_pos.shape,
+            minval=-cfg.rsi_joint_pos,
+            maxval=cfg.rsi_joint_pos,
+        )
+    root_pos = ref_motion.body_pos_w[0] + pose_noise[:3]
+    root_quat = mu.quat_mul(
+        mu.quat_from_euler_xyz(pose_noise[3], pose_noise[4], pose_noise[5]),
+        ref_motion.body_quat_w[0],
+    )
+    lin_vel = ref_motion.body_lin_vel_w[0] + vel_noise[:3]
+    ang_vel = ref_motion.body_ang_vel_w[0] + vel_noise[3:]
+    joint_pos = jnp.clip(joint_pos + joint_noise, joint_lowers, joint_uppers)
+    qpos = jnp.concatenate([root_pos, root_quat, joint_pos])
+    # Free-joint angular velocity is in the body frame
+    ang_vel_b = mu.quat_apply_inverse(root_quat, ang_vel)
+    return qpos, jnp.concatenate([lin_vel, ang_vel_b, ref_motion.joint_vel])
+
+
+def push(data: mjx.Data, step, interval, key: jax.Array, velocity) -> mjx.Data:
+    """Random base velocity kick every ``interval`` steps."""
+    limit = jnp.array(velocity)
+    kick = jax.random.uniform(key, (6,), minval=-limit, maxval=limit)
+    apply = jnp.mod(step + 1, interval) == 0
+    return data.replace(qvel=data.qvel.at[:6].add(jnp.where(apply, kick, 0.0)))
+
+
+def soft_joint_limits(m: mujoco.MjModel, factor: float) -> tuple[jax.Array, jax.Array]:
+    lowers, uppers = m.jnt_range[1:].T
+    center, half = (lowers + uppers) / 2, (uppers - lowers) / 2
+    return jnp.array(center - half * factor), jnp.array(center + half * factor)
+
+
+def sq_dist(a: jax.Array, b: jax.Array) -> jax.Array:
+    return jnp.sum(jnp.square(a - b), axis=-1)
+
+
+def sq_ori_err(q1: jax.Array, q2: jax.Array) -> jax.Array:
+    return mu.quat_error_magnitude(q1, q2) ** 2
+
+
+def exp_reward(err: jax.Array, weight: float, std: float) -> jax.Array:
+    """weight * exp(-mean(err) / std^2); err is a squared error."""
+    return weight * jnp.exp(-jnp.mean(err) / std**2)
