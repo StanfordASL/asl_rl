@@ -331,9 +331,7 @@ class TrackingEnv(Environment):
             dr_params=dr_params,
             sampler_failure_ema=failure_ema,
         )
-        ref_motion = self.motion[frame]
-        robot_motion = self._data_to_robot_motion(data)
-        return self._get_obs(state, ref_motion, robot_motion, obs_key), state
+        return self._get_obs(state, obs_key), state
 
     def step(self, key: jax.Array, state: TrackingState, action: jax.Array, ctx=None):
         push_key, obs_key = jax.random.split(key)
@@ -380,7 +378,7 @@ class TrackingEnv(Environment):
             f"sampler/{k}": v
             for k, v in self.sampler.metrics(next_state.sampler_failure_ema).items()
         }
-        obs = self._get_obs(next_state, ref_motion, robot_motion, obs_key)
+        obs = self._get_obs(next_state, obs_key)
         return obs, next_state, reward, terminated, truncated, info
 
     def _sim_step(self, model, data, state: TrackingState, action) -> mjx.Data:
@@ -396,14 +394,10 @@ class TrackingEnv(Environment):
         data, _ = jax.lax.scan(substep, data, jnp.arange(self.n_substeps))
         return mjx.forward(model, data)  # refresh xpos, sensors, ... for the obs
 
-    def _get_obs(
-        self,
-        state: TrackingState,
-        ref_motion: Motion,
-        robot_motion: Motion,
-        key: jax.Array,
-    ) -> Observation:
+    def _get_obs(self, state: TrackingState, key: jax.Array) -> Observation:
         cfg, data = self.cfg, state.data
+        ref_motion = self.motion[self._frame(state)]
+        robot_motion = self._data_to_robot_motion(data)
         anchor = g1.ANCHOR_IDX
         anchor_pos, anchor_quat = (
             robot_motion.body_pos_w[anchor],
