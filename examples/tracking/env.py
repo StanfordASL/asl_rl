@@ -104,8 +104,11 @@ def reanchor(ref_motion: Motion, robot_motion: Motion) -> Motion:
 
 
 # TODO: decide if this should take in a yaw-invariant orientation?
+# TODO: This is just a concatenate wrapper, decide if necessary. It
+# does help enforce the right order, I suppose
 def actor_observation(
-    ref_motion: Motion,
+    ref_joint_pos: jax.Array,
+    ref_joint_vel: jax.Array,
     anchor_ori_6d: jax.Array,
     base_ang_vel: jax.Array,
     joint_pos: jax.Array,
@@ -114,8 +117,8 @@ def actor_observation(
 ) -> jax.Array:
     return jnp.concatenate(
         [
-            ref_motion.joint_pos,
-            ref_motion.joint_vel,
+            ref_joint_pos,
+            ref_joint_vel,
             anchor_ori_6d,
             base_ang_vel,
             joint_pos,
@@ -416,7 +419,8 @@ class TrackingEnv(Environment):
 
         keys = jax.random.split(key, 4)
         actor = actor_observation(
-            ref_motion,
+            ref_motion.joint_pos,
+            ref_motion.joint_vel,
             noisy(anchor_ori, cfg.noise_anchor_ori, keys[0]),
             noisy(ang_vel, cfg.noise_base_ang_vel, keys[1]),
             # The actor reads biased encoders; the critic the true joint positions

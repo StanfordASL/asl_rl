@@ -63,7 +63,13 @@ def main():
         ref_motion = motion[frame]
         anchor_ori = anchor_orientation_6d(ref_motion, anchor_quat)
         obs = actor_observation(
-            ref_motion, anchor_ori, gyro, joint_pos, joint_vel, last_action
+            ref_motion.joint_pos,
+            ref_motion.joint_vel,
+            anchor_ori,
+            gyro,
+            joint_pos,
+            joint_vel,
+            last_action,
         )
         assert obs.shape == (obs_dim,), "Obs layout doesn't match checkpoint"
         obs = jnp.clip(jnp.nan_to_num(obs), -cfg.obs_clip, cfg.obs_clip)
