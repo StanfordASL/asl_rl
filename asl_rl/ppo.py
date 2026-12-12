@@ -48,7 +48,7 @@ class Batch(NamedTuple):
     norm_obs: Observation  # obs after normalizer.normalize (identity if disabled)
     policy_output: PolicyOutput  # pre-update policy
     # From GAE
-    advantage: jax.Array  # raw (normalized inside _sgd_update)
+    norm_advantage: jax.Array  # normalized advantage
     target: jax.Array  # value target (returns)
     # For the symmetry loss: normalize(mirror_observation_fn(obs)). None if disabled
     norm_mirror_obs: Observation | None = None
@@ -157,9 +157,10 @@ def loss_fn(
 
     # Policy surrogate loss
     ratio = jnp.exp(new_log_prob - old_output.log_prob)
-    surr1 = ratio * batch.advantage
+    surr1 = ratio * batch.norm_advantage
     surr2 = (
-        jnp.clip(ratio, 1.0 - cfg.clip_param, 1.0 + cfg.clip_param) * batch.advantage
+        jnp.clip(ratio, 1.0 - cfg.clip_param, 1.0 + cfg.clip_param)
+        * batch.norm_advantage
     )
     policy_loss = -jnp.minimum(surr1, surr2).mean()
 
@@ -257,10 +258,8 @@ def _sgd_update(
     cfg: PPOConfig,
     mirror_action_fn: Callable | None = None,
 ) -> tuple[TrainState, dict[str, jax.Array]]:
-    batch = batch._replace(advantage=normalize_advantages(batch.advantage))
-
     # Flatten (num_steps, num_envs, *) into a single batch axis
-    batch_size = batch.advantage.shape[0] * batch.advantage.shape[1]
+    batch_size = batch.target.shape[0] * batch.target.shape[1]
     flat_batch = jax.tree.map(lambda x: x.reshape(batch_size, *x.shape[2:]), batch)
 
     def _update_epoch(train_state, perm_key):
@@ -338,7 +337,7 @@ def update(
     batch = Batch(
         norm_obs=normalizer.normalize(rollout.obs),
         policy_output=rollout.policy_output,
-        advantage=advantages,
+        norm_advantage=normalize_advantages(advantages),
         target=targets,
         norm_mirror_obs=norm_mirror_obs,
     )
