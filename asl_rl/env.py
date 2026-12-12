@@ -55,6 +55,13 @@ class Environment:
         raise NotImplementedError
 
     @property
+    def obs_normalization_mask(self) -> Observation | None:
+        # (Optional) Which obs dims to normalize when obs normalization is enabled:
+        # a boolean mask with the same structure as the obs (True = normalize,
+        # False = leave as is). None = normalize all dims
+        return None
+
+    @property
     def action_dim(self) -> int:
         # Size of the action vector. Note: actions are not clipped or scaled by
         # the runner; any action processing is part of the env's step()

@@ -142,7 +142,7 @@ class OnPolicyRunner:
         self.normalizer = Normalizer.create(
             obs_template,
             enabled=self.cfg.obs_normalization,
-            mask=self.cfg.obs_normalization_mask,
+            mask=env.obs_normalization_mask,
         )
         self.current_learning_iteration = 0
 

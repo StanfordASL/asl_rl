@@ -28,6 +28,9 @@ class Normalizer:
 
     @classmethod
     def create(cls, obs_sample, enabled: bool = True, mask=None) -> "Normalizer":
+        if mask is not None:
+            # Store the mask as hashable tuples
+            mask = jax.tree.map(_to_tuple, mask, is_leaf=_is_mask_leaf)
         return cls(
             mean=jax.tree.map(lambda x: jnp.zeros(x.shape[-1]), obs_sample),
             var=jax.tree.map(lambda x: jnp.ones(x.shape[-1]), obs_sample),
@@ -86,11 +89,19 @@ class Normalizer:
         )
 
 
-def _tree_where(mask, x, fill: float):
-    def _is_leaf(_mask):
-        return _mask is None or type(_mask) is tuple
+# Helpers #
 
+
+def _is_mask_leaf(mask) -> bool:
+    return mask is None or type(mask) in (tuple, list)
+
+
+def _to_tuple(mask) -> tuple[bool, ...] | None:
+    return None if mask is None else tuple(np.asarray(mask, bool).tolist())
+
+
+def _tree_where(mask, x, fill: float):
     def _where(_mask, _x):
         return _x if _mask is None else jnp.where(np.asarray(_mask), _x, fill)
 
-    return jax.tree.map(_where, mask, x, is_leaf=_is_leaf)
+    return jax.tree.map(_where, mask, x, is_leaf=_is_mask_leaf)
