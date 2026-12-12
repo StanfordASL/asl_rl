@@ -69,7 +69,7 @@ def calculate_gae(
     truncations = jnp.logical_and(truncated, jnp.logical_not(terminated)).astype(
         rewards.dtype
     )
-    rewards = rewards + gamma * values * truncations
+    bootstrapped_rewards = rewards + gamma * values * truncations
     dones = jnp.logical_or(terminated, truncated)
 
     def _get_advantages(gae_and_next_value, step_data):
@@ -79,7 +79,7 @@ def calculate_gae(
         gae = delta + gamma * lam * (1.0 - done) * gae
         return (gae, value), gae
 
-    step_data = (rewards, values, dones)
+    step_data = (bootstrapped_rewards, values, dones)
     _, advantages = jax.lax.scan(
         _get_advantages,
         (jnp.zeros_like(last_val), last_val),
