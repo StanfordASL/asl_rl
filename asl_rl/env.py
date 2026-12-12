@@ -20,15 +20,30 @@ class Observation(NamedTuple):
 
 
 class Environment:
+    """Base Environment class"""
+
+    # Required methods
+
+    def reset(self, key: jax.Array, ctx=None) -> tuple[Observation, State]:
+        raise NotImplementedError
+
+    def step(
+        self, key: jax.Array, state: State, action: jax.Array, ctx=None
+    ) -> tuple[Observation, State, float, bool, bool, dict[str, Any]]:
+        raise NotImplementedError
+
+    @property
+    def action_dim(self) -> int:
+        raise NotImplementedError
+
+    # Advanced / optional methods
+
     def context(self):
         # (Advanced feature) Static data that is not closed over
         # Usually None for most envs, unless using a large dataset
         # NOTE: This might not be needed after jax>=0.12.1 (handled
         # automatically, see docs on JAX_USE_SIMPLIFIED_JAXPR_CONSTANTS)
         return None
-
-    def reset(self, key: jax.Array, ctx=None) -> tuple[Observation, State]:
-        raise NotImplementedError
 
     def reset_from(
         self, key: jax.Array, state: State, ctx=None
@@ -38,11 +53,6 @@ class Environment:
         # which continually tracks the states at which failures occur)
         del state  # Default implementation just reverts to standard reset()
         return self.reset(key, ctx)
-
-    def step(
-        self, key: jax.Array, state: State, action: jax.Array, ctx=None
-    ) -> tuple[Observation, State, float, bool, bool, dict[str, Any]]:
-        raise NotImplementedError
 
     def mirror_observation(self, obs: Observation) -> Observation:
         # (Optional, for symmmetry) Reflect an observation across the
@@ -60,12 +70,6 @@ class Environment:
         # a boolean mask with the same structure as the obs (True = normalize,
         # False = leave as is). None = normalize all dims
         return None
-
-    @property
-    def action_dim(self) -> int:
-        # Size of the action vector. Note: actions are not clipped or scaled by
-        # the runner; any action processing is part of the env's step()
-        raise NotImplementedError
 
 
 # Helpers #
