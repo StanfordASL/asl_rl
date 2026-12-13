@@ -47,8 +47,6 @@ class MLP(nn.Module):
 
 
 class ActorCritic(nn.Module):
-    """Combines a user-provided actor and critic into a diagonal Gaussian policy"""
-
     actor: nn.Module  # actor obs -> action mean, shape (..., action_dim)
     critic: nn.Module  # critic obs -> value, shape (..., 1)
     action_dim: int

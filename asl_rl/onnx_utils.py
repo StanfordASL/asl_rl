@@ -13,7 +13,7 @@ _TO_ONNX_ACT = {"relu": "Relu", "tanh": "Tanh", "elu": "Elu"}
 
 def export_to_onnx(
     model: MLP,
-    params: dict,  # the actor's params, i.e. checkpoint["params"]["actor"]
+    params: dict,  # checkpoint["params"]["actor"]
     path: str,
     normalizer: Normalizer = None,
     input_name: str = "obs",
