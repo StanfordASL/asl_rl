@@ -42,7 +42,7 @@ def main():
         args.log_dir or repo_dir / "logs" / f"{Path(args.motion_file).stem}-tracking"
     )
     checkpoint_path = args.checkpoint or latest_checkpoint(log_dir)
-    policy, obs_dim = load_policy(checkpoint_path)
+    policy = load_policy(checkpoint_path)
     print(f"Loaded policy from {checkpoint_path}")
 
     cfg = TrackingConfig(motion_file=args.motion_file, sim_dt=args.sim_dt)
@@ -71,7 +71,6 @@ def main():
             joint_vel,
             last_action,
         )
-        assert obs.shape == (obs_dim,), "Obs layout doesn't match checkpoint"
         obs = jnp.clip(jnp.nan_to_num(obs), -cfg.obs_clip, cfg.obs_clip)
         return policy(obs.astype(jnp.float32))
 

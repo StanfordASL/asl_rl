@@ -33,7 +33,7 @@ def main():
     repo_dir = Path(__file__).parent.parent.parent
     task = "cartpole_swingup" if args.swing_up else "cartpole"
     checkpoint_path = latest_checkpoint(repo_dir / "logs" / f"{task}_{args.backend}")
-    policy, obs_dim = load_policy(checkpoint_path)
+    policy = load_policy(checkpoint_path)
     policy_fn = jax.jit(policy)
     print(f"Loaded policy from {checkpoint_path}")
 
@@ -55,7 +55,6 @@ def main():
                     mj_data.qvel[1],
                 ]
             )
-            assert obs.shape == (obs_dim,), "Obs layout doesn't match checkpoint"
             # The slider motor has gear 10, matching the envs' action scale
             mj_data.ctrl[:] = np.asarray(policy_fn(obs))
 

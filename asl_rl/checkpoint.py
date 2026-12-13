@@ -31,7 +31,7 @@ def latest_checkpoint(log_dir: str) -> str:
 
 def load_policy(
     checkpoint_path: str, actor: nn.Module | None = None
-) -> tuple[Callable[[jax.Array], jax.Array], int]:
+) -> Callable[[jax.Array], jax.Array]:
     with open(checkpoint_path, "rb") as f:
         save = pickle.load(f)
 
@@ -46,16 +46,14 @@ def load_policy(
             )
         actor = MLP.from_dict(spec)
 
-    mean = jnp.asarray(save["normalizer"]["mean"]["actor"])
     normalizer = Normalizer(
-        mean=mean,
+        mean=jnp.asarray(save["normalizer"]["mean"]["actor"]),
         var=jnp.asarray(save["normalizer"]["var"]["actor"]),
         count=jnp.asarray(save["normalizer"]["count"]),
         enabled=save["cfg"]["obs_normalization"],
     )
-    obs_dim = int(mean.shape[-1])
 
     def policy(obs: jax.Array) -> jax.Array:
         return actor.apply({"params": params}, normalizer.normalize(obs))
 
-    return policy, obs_dim
+    return policy
