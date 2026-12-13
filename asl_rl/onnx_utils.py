@@ -3,7 +3,7 @@ import onnx
 from onnx import TensorProto, helper, numpy_helper
 
 from asl_rl.env import Observation
-from asl_rl.model import ActorCritic
+from asl_rl.model import MLP
 from asl_rl.normalizer import NORMALIZATION_EPS, Normalizer
 
 OPSET = 13
@@ -12,17 +12,17 @@ _TO_ONNX_ACT = {"relu": "Relu", "tanh": "Tanh", "elu": "Elu"}
 
 
 def export_to_onnx(
-    model: ActorCritic,
-    params: dict,
+    model: MLP,
+    params: dict,  # the actor's params, i.e. checkpoint["params"]["actor"]
     path: str,
     normalizer: Normalizer = None,
     input_name: str = "obs",
 ) -> onnx.ModelProto:
 
-    n_actor_layers = len(model.actor_hidden_dims) + 1
+    n_layers = len(model.hidden_dims) + 1
     layers = [
         (params[f"Dense_{i}"]["kernel"], params[f"Dense_{i}"]["bias"])
-        for i in range(n_actor_layers)
+        for i in range(n_layers)
     ]
     act_op = _TO_ONNX_ACT[model.activation]
 

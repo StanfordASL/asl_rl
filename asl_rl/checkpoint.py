@@ -4,12 +4,12 @@ import glob
 import os
 import pickle
 from collections.abc import Callable
-from typing import Any
 
+import flax.linen as nn
 import jax
 import jax.numpy as jnp
 
-from asl_rl.model import ActorCritic
+from asl_rl.model import MLP
 from asl_rl.normalizer import Normalizer
 
 
@@ -30,35 +30,32 @@ def latest_checkpoint(log_dir: str) -> str:
 
 
 def load_policy(
-    checkpoint_path: str, network: Any | None = None
+    checkpoint_path: str, actor: nn.Module | None = None
 ) -> tuple[Callable[[jax.Array], jax.Array], int]:
     with open(checkpoint_path, "rb") as f:
         save = pickle.load(f)
 
-    cfg = save["cfg"]
-    params = jax.tree.map(jnp.asarray, save["params"])
+    params = jax.tree.map(jnp.asarray, save["params"]["actor"])
 
-    if network is None:
-        spec = save.get("network")
+    if actor is None:
+        spec = save.get("actor")
         if spec is None:
             raise ValueError(
-                f"{checkpoint_path} was trained with a custom network; "
-                "pass it to load_policy(network=...)"
+                f"{checkpoint_path} was trained with a custom actor; "
+                "pass it to load_policy(actor=...)"
             )
-        network = ActorCritic.from_dict(spec)
+        actor = MLP.from_dict(spec)
 
+    mean = jnp.asarray(save["normalizer"]["mean"]["actor"])
     normalizer = Normalizer(
-        mean=jnp.asarray(save["normalizer"]["mean"]["actor"]),
+        mean=mean,
         var=jnp.asarray(save["normalizer"]["var"]["actor"]),
         count=jnp.asarray(save["normalizer"]["count"]),
-        enabled=cfg["obs_normalization"],
+        enabled=save["cfg"]["obs_normalization"],
     )
-    obs_dim = int(save["obs_shapes"]["actor"][-1])
-    critic_dummy = jnp.zeros(save["obs_shapes"]["critic"])
+    obs_dim = int(mean.shape[-1])
 
     def policy(obs: jax.Array) -> jax.Array:
-        obs = normalizer.normalize(obs)
-        mean, _, _ = network.apply({"params": params}, obs, critic_dummy)
-        return mean
+        return actor.apply({"params": params}, normalizer.normalize(obs))
 
     return policy, obs_dim

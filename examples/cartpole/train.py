@@ -1,7 +1,7 @@
 import argparse
 from pathlib import Path
 
-from asl_rl import ActorCritic, OnPolicyRunner, PPOConfig
+from asl_rl import MLP, OnPolicyRunner, PPOConfig
 
 
 def make_env(backend, swing_up):
@@ -47,17 +47,22 @@ def main():
     env = make_env(args.backend, args.swing_up)
     task = "cartpole_swingup" if args.swing_up else "cartpole"
 
-    network = ActorCritic(
-        action_dim=env.action_dim,
-        actor_hidden_dims=(64, 64),
-        critic_hidden_dims=(64, 64),
+    actor = MLP(
+        env.action_dim,
+        hidden_dims=(64, 64),
         activation="elu",
-        init_std=1.0,
+        output_init_scale=0.01,
+    )
+    critic = MLP(
+        1,
+        hidden_dims=(64, 64),
+        activation="elu",
+        output_init_scale=1.0,
     )
 
     repo_dir = Path(__file__).parent.parent.parent
     log_dir = repo_dir / "logs" / f"{task}_{args.backend}"
-    runner = OnPolicyRunner(env, ppo_cfg, network, log_dir=log_dir)
+    runner = OnPolicyRunner(env, ppo_cfg, actor, critic, log_dir=log_dir)
 
     num_iterations = 250
     print(f"Starting training for {num_iterations} iterations...")

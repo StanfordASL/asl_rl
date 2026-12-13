@@ -23,7 +23,7 @@ from asl_rl.env import (
     check_mirror,
     step_with_autoreset,
 )
-from asl_rl.model import ActorCritic
+from asl_rl.model import MLP, ActorCritic
 from asl_rl.normalizer import Normalizer
 from asl_rl.utils import replicate_attrs, tree_to_float32
 
@@ -64,7 +64,8 @@ class OnPolicyRunner:
         self,
         env: Environment,
         cfg: PPOConfig,
-        network: nn.Module,
+        actor: nn.Module,
+        critic: nn.Module,
         log_dir: str | os.PathLike,
         logger: Any = None,  # anything with log(data, step) and save(path)
     ):
@@ -124,8 +125,13 @@ class OnPolicyRunner:
             lambda x: jnp.zeros(x.shape[1:], x.dtype), batch_obs
         )
 
-        if isinstance(network, ActorCritic):
-            assert network.action_dim == env.action_dim
+        network = ActorCritic(
+            actor=actor,
+            critic=critic,
+            action_dim=env.action_dim,
+            init_std=self.cfg.init_std,
+        )
+        _check_actor_critic_shapes(actor, critic, obs_template, env.action_dim)
 
         if self.cfg.use_symmetry:
             self.key, mirror_key = jax.random.split(self.key)
@@ -149,12 +155,8 @@ class OnPolicyRunner:
         # Static metadata to include in saved checkpoints
         self.checkpoint_metadata = {
             "cfg": self.cfg.to_dict(),
-            # Store obs shapes for inferring input size
-            # (especially useful for custom networks)
-            "obs_shapes": {
-                k: tuple(v.shape) for k, v in obs_template._asdict().items()
-            },
-            "network": network.to_dict() if type(network) is ActorCritic else None,
+            "actor": actor.to_dict() if type(actor) is MLP else None,
+            "critic": critic.to_dict() if type(critic) is MLP else None,
         }
 
     def _vectorized_reset(self, keys: jax.Array, ctx=None) -> tuple[Observation, State]:
@@ -448,3 +450,13 @@ def _compute_metrics(
     # "Undo" the pmean by multiplying back the number of devices
     metrics["num_completed_episodes"] *= jax.lax.axis_size(DEVICE_AXIS)
     return metrics
+
+
+def _check_actor_critic_shapes(
+    actor: nn.Module, critic: nn.Module, obs: Observation, action_dim: int
+) -> None:
+    key = jax.random.PRNGKey(0)
+    mean = jax.eval_shape(lambda o: actor.init_with_output(key, o)[0], obs.actor)
+    value = jax.eval_shape(lambda o: critic.init_with_output(key, o)[0], obs.critic)
+    assert mean.shape == (action_dim,)
+    assert value.shape == (1,)

@@ -46,6 +46,10 @@ class PPOConfig:
     symmetry_loss_coef: float = 0.0
     """Symmetry loss coefficient for the actor. Requires mirror_observation/mirror_action in the env. 0=disabled"""
 
+    # Policy
+    init_std: float = 1.0
+    """Initial std of the Gaussian action distribution (learned, state-independent)"""
+
     # Normalization
     obs_normalization: bool = False
     """Whether to normalize the observations"""
@@ -71,6 +75,7 @@ class PPOConfig:
         assert self.save_interval >= 0
         assert self.lr_min <= self.lr_max
         assert self.symmetry_loss_coef >= 0.0
+        assert self.init_std > 0.0
         assert self.num_envs % self.num_devices == 0
         batch_size_per_device = self.num_steps_per_env * self.num_envs_per_device
         assert batch_size_per_device % self.num_minibatches == 0

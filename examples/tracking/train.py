@@ -3,7 +3,7 @@ from pathlib import Path
 
 from env import TrackingConfig, TrackingEnv
 
-from asl_rl import ActorCritic, OnPolicyRunner, PPOConfig
+from asl_rl import MLP, OnPolicyRunner, PPOConfig
 from asl_rl.wandb_utils import Logger
 
 
@@ -46,12 +46,17 @@ def main():
         env_cfg, num_envs_per_device=ppo_cfg.num_envs // ppo_cfg.num_devices
     )
 
-    network = ActorCritic(
-        action_dim=env.action_dim,
-        actor_hidden_dims=(512, 256, 128),
-        critic_hidden_dims=(512, 256, 128),
+    actor = MLP(
+        env.action_dim,
+        hidden_dims=(512, 256, 128),
         activation="elu",
-        init_std=1.0,
+        output_init_scale=0.01,
+    )
+    critic = MLP(
+        1,
+        hidden_dims=(512, 256, 128),
+        activation="elu",
+        output_init_scale=1.0,
     )
 
     # We'll use wandb for this example, as training takes a while
@@ -61,11 +66,16 @@ def main():
     logger = Logger(
         project=wandb_project,
         name=run_name,
-        config={"ppo": ppo_cfg, "network": network.to_dict(), "env": env.cfg},
+        config={
+            "ppo": ppo_cfg,
+            "actor": actor.to_dict(),
+            "critic": critic.to_dict(),
+            "env": env.cfg,
+        },
     )
     repo_dir = Path(__file__).parent.parent.parent
     log_dir = args.log_dir or repo_dir / "logs" / run_name
-    runner = OnPolicyRunner(env, ppo_cfg, network, log_dir=log_dir, logger=logger)
+    runner = OnPolicyRunner(env, ppo_cfg, actor, critic, log_dir=log_dir, logger=logger)
     if args.checkpoint:
         runner.load(args.checkpoint)
     runner.learn(args.iterations)
