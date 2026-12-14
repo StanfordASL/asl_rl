@@ -2,7 +2,6 @@ from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
-import numpy as np
 
 State = Any  # Pytree, defined on a per-env basis
 
@@ -63,41 +62,32 @@ class Environment:
         # False = leave as is). None = normalize all dims
         return None
 
-    # Pytree registration stuff
+    # Pytree registration: attributes on self are compile-time constants, except
+    # those listed in data_fields, which are runtime inputs (use for large data)
+
+    data_fields: tuple[str, ...] = ()
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)
         jax.tree_util.register_pytree_with_keys_class(cls)
 
     def tree_flatten_with_keys(self):
-        attrs = dict(vars(self))
-        # Detect the data attributes on a user-built env. Envs rebuilt by JAX keep
-        # the original split, since their leaves may be tracers or placeholders
-        names = attrs.pop(_DATA_NAMES, None)
-        if names is None:
-            names = tuple(sorted(k for k, v in attrs.items() if _has_array(v)))
-        static = tuple((k, v) for k, v in attrs.items() if k not in names)
-        children = [(jax.tree_util.GetAttrKey(k), attrs[k]) for k in names]
-        return children, (names, static)
+        children = [
+            (jax.tree_util.GetAttrKey(k), getattr(self, k)) for k in self.data_fields
+        ]
+        # Static attrs are carried by the original env (compared by identity)
+        return children, self.__dict__.get("_source_env", self)
 
     @classmethod
-    def tree_unflatten(cls, aux, children):
-        names, static = aux
+    def tree_unflatten(cls, source_env, children):
         env = object.__new__(cls)
-        env.__dict__.update(static)
-        env.__dict__.update(zip(names, children))
-        env.__dict__[_DATA_NAMES] = names
+        env.__dict__.update(vars(source_env))
+        env.__dict__.update(zip(cls.data_fields, children))
+        env._source_env = source_env
         return env
 
 
 # Helpers #
-
-
-_DATA_NAMES = "_pytree_data_names"
-
-
-def _has_array(x: Any) -> bool:
-    return any(isinstance(v, (jax.Array, np.ndarray)) for v in jax.tree.leaves(x))
 
 
 def _has_where(x: Any) -> bool:

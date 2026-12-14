@@ -85,8 +85,7 @@ class OnPolicyRunner:
         self.sharded = NamedSharding(mesh, P(DEVICE_AXIS))
         self.replicated = NamedSharding(mesh, P())
 
-        # The env is a pytree: replicate its array data across the mesh once,
-        # then pass it to the jitted functions as an (undonated) argument
+        # Replicate the env's data_fields across the mesh
         self.env = jax.device_put(env, self.replicated)
 
         # Seed / keys

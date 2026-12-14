@@ -99,6 +99,8 @@ class TrackingState:
 class TrackingEnv(Environment):
     """Whole-body motion tracking for the Unitree G1"""
 
+    data_fields = ("motion",)  # Large, so don't embed in the compiled program
+
     def __init__(
         self,
         cfg: TrackingConfig,
