@@ -1,3 +1,4 @@
+import copy
 import os
 import pickle
 import time
@@ -85,8 +86,8 @@ class OnPolicyRunner:
         self.sharded = NamedSharding(mesh, P(DEVICE_AXIS))
         self.replicated = NamedSharding(mesh, P())
 
-        # Replicate the env's data_fields across the mesh
-        self.env = jax.device_put(env, self.replicated)
+        # Replicate all env arrays: data_fields are passed in, the rest closed over
+        self.env = _replicate_env(env, self.replicated)
 
         # Seed / keys
         self.key = jax.random.PRNGKey(self.cfg.seed)
@@ -342,6 +343,16 @@ class OnPolicyRunner:
         print(
             f"Loaded checkpoint from {path} (iteration {self.current_learning_iteration})"
         )
+
+
+def _replicate_env(env: Environment, sharding: NamedSharding) -> Environment:
+    def put(x):
+        return jax.device_put(x, sharding) if isinstance(x, jax.Array) else x
+
+    replicated = copy.copy(env)
+    for name, value in vars(env).items():
+        setattr(replicated, name, jax.tree.map(put, value))
+    return replicated
 
 
 def _collect_rollout(
