@@ -32,10 +32,11 @@ The `[all]` flag on installation, by default, installs all backends, cuda13-comp
 
 ## Examples
 
-`asl-rl` comes bundled with two examples:
+`asl-rl` comes bundled with three examples:
 
 - (Continuous) cartpole, based on the [cartpole example from `mjlab`](https://github.com/mujocolab/mjlab/tree/8bb2bc9e187797689ec82c78c35019afd2fd0376/src/mjlab/tasks/cartpole). 
 - Humanoid whole-body tracking (BeyondMimic), also based on the [tracking example from `mjlab`](https://github.com/mujocolab/mjlab/tree/a982b2105607524dd5f3567e12ae6cbc325113de/src/mjlab/tasks/tracking)
+- Humanoid velocity-tracking locomotion, based on the [velocity example from `mjlab`](https://github.com/mujocolab/mjlab/tree/main/src/mjlab/tasks/velocity)
 
 ### Cartpole
 
@@ -48,6 +49,12 @@ Check out [examples/cartpole/README.md](examples/cartpole/README.md) for more in
 This example steps things up a notch in terms of sim complexity, and acts as a guide for how to use `asl-rl` and `mjx-warp` together for high-performance PPO on nontrivial examples. 
 
 Check out [examples/tracking/README.md](examples/tracking/README.md) for more info!
+
+### Humanoid Locomotion
+
+Walking on flat ground, following joystick-style velocity commands. This uses the same G1 model and `mjx-warp` setup as the tracking example, but needs no motion data, so it's the quickest way to get a humanoid policy running.
+
+Check out [examples/locomotion/README.md](examples/locomotion/README.md) for more info!
 
 
 ## Speed
