@@ -32,10 +32,9 @@ class LocomotionConfig:
     cmd_resample_interval_range: tuple[float, float] = (3.0, 8.0)
     cmd_standing_fraction: float = 0.1
     cmd_forward_only_fraction: float = 0.2
-    cmd_turn_only_fraction: float = 0.1
+    cmd_turn_only_fraction: float = 0.2
 
     # Actor observation noise (uniform half-widths)
-    noise_base_lin_vel: float = 0.5
     noise_base_ang_vel: float = 0.2
     noise_projected_gravity: float = 0.05
     noise_joint_pos: float = 0.01
@@ -53,7 +52,8 @@ class LocomotionConfig:
     w_foot_slip: float = -0.1
     w_foot_clearance: float = -2.0
     w_air_time: float = 0.25
-    w_soft_landing: float = 0.0  # TODO: revisit soft landing to reduce landing forces (disabled for now)
+    w_soft_landing: float = 0.0
+    w_foot_tilt: float = -1.0
     std_track_lin_vel: float = 0.5
     std_track_ang_vel: float = 0.5
     std_upright: float = 0.4472
@@ -61,7 +61,7 @@ class LocomotionConfig:
     # Command speeds (|v_xy| + |w_z|) that switch the posture reward's stds
     pose_walking_threshold: float = 0.05
     pose_running_threshold: float = 1.5
-    # Foot rewards only apply when the command speed exceeds this
+    # Foot rewards (except tilt) only apply when the command speed exceeds this
     foot_cmd_threshold: float = 0.05
     foot_clearance_height: float = 0.1
     # Air time is rewarded per foot while within this range (seconds)
@@ -174,12 +174,11 @@ class LocomotionEnv(Environment):
         nu = self.nu
 
         def mirror_actor(x):
-            lin_vel, ang_vel, gravity, pos, vel, act, cmd = jnp.split(
-                x, np.cumsum([3, 3, 3, nu, nu, nu])
+            ang_vel, gravity, pos, vel, act, cmd = jnp.split(
+                x, np.cumsum([3, 3, nu, nu, nu])
             )
             return jnp.concatenate(
                 [
-                    lin_vel * polar,
                     ang_vel * axial,
                     gravity * polar,
                     joints(pos),
@@ -189,12 +188,15 @@ class LocomotionEnv(Environment):
                 ]
             )
 
-        # The critic is the clean actor obs, then friction, encoder bias, and
-        # (left, right) foot contact and air time
-        n = obs.actor.shape[-1]
-        actor_part, friction, bias, feet = jnp.split(obs.critic, [n, n + 1, n + 1 + nu])
+        # The critic is the base linear velocity, the clean actor obs, then
+        # friction, encoder bias, and (left, right) foot contact and air time
+        n = 3 + obs.actor.shape[-1]
+        lin_vel, actor_part, friction, bias, feet = jnp.split(
+            obs.critic, [3, n, n + 1, n + 1 + nu]
+        )
         critic = jnp.concatenate(
             [
+                lin_vel * polar,
                 mirror_actor(actor_part),
                 friction,
                 joints(bias),
@@ -348,23 +350,23 @@ class LocomotionEnv(Environment):
         joint_pos_rel = data.qpos[7:] - self.default_pose
         joint_vel = data.qvel[6:]
 
-        keys = jax.random.split(key, 5)
+        keys = jax.random.split(key, 4)
         actor = actor_observation(
-            noisy(lin_vel, cfg.noise_base_lin_vel, keys[0]),
-            noisy(ang_vel, cfg.noise_base_ang_vel, keys[1]),
-            noisy(gravity, cfg.noise_projected_gravity, keys[2]),
+            noisy(ang_vel, cfg.noise_base_ang_vel, keys[0]),
+            noisy(gravity, cfg.noise_projected_gravity, keys[1]),
             # The actor reads biased encoders; the critic the true joint positions
-            noisy(joint_pos_rel + state.encoder_bias, cfg.noise_joint_pos, keys[3]),
-            noisy(joint_vel, cfg.noise_joint_vel, keys[4]),
+            noisy(joint_pos_rel + state.encoder_bias, cfg.noise_joint_pos, keys[2]),
+            noisy(joint_vel, cfg.noise_joint_vel, keys[3]),
             state.last_act,
             state.command,
         )
 
-        # Privileged critic
+        # Privileged critic, including the base linear velocity, which is not
+        # reliably measured on hardware
         critic = jnp.concatenate(
             [
+                lin_vel,
                 actor_observation(
-                    lin_vel,
                     ang_vel,
                     gravity,
                     joint_pos_rel,
@@ -417,8 +419,9 @@ class LocomotionEnv(Environment):
         )
 
         # Feet: no slipping while in contact, lift to the target height while
-        # swinging (weighted by foot speed), and take steps (reward each foot
-        # while its air time is in range), but only when commanded to move
+        # swinging (weighted by foot speed), take steps (reward each foot while
+        # its air time is in range), and land softly, but only when commanded
+        # to move
         moving = speed > cfg.foot_cmd_threshold
         contact = self._foot_contact(data)
         foot_speed = jnp.linalg.norm(self._foot_vel(data)[:, :2], axis=-1)
@@ -434,6 +437,9 @@ class LocomotionEnv(Environment):
         # Landing: in contact now, but was in the air on the previous step
         landing = contact * (state.air_time > 0)
         landing_force = jnp.sum(self._foot_force(data) * landing)
+        # Keep the soles flat (sine of each foot's tilt from horizontal)
+        foot_gravity = jax.vmap(projected_gravity)(data.xquat[self.foot_body_ids])
+        foot_tilt = jnp.sum(jnp.linalg.norm(foot_gravity[:, :2], axis=-1))
 
         return {
             "track_lin_vel": cfg.w_track_lin_vel
@@ -454,6 +460,7 @@ class LocomotionEnv(Environment):
             "foot_clearance": cfg.w_foot_clearance * moving * foot_clearance,
             "air_time": cfg.w_air_time * moving * air_time,
             "soft_landing": cfg.w_soft_landing * moving * landing_force,
+            "foot_tilt": cfg.w_foot_tilt * foot_tilt,
         }
 
     def _failures(self, data: mjx.Data) -> dict[str, jax.Array]:
@@ -495,7 +502,6 @@ def mirror_name(name: str) -> str:
 
 
 def actor_observation(
-    base_lin_vel: jax.Array,
     base_ang_vel: jax.Array,
     projected_gravity: jax.Array,
     joint_pos: jax.Array,
@@ -505,7 +511,6 @@ def actor_observation(
 ) -> jax.Array:
     return jnp.concatenate(
         [
-            base_lin_vel,
             base_ang_vel,
             projected_gravity,
             joint_pos,

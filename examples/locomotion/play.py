@@ -60,13 +60,11 @@ def main():
 
     default_pose = m.keyframe("home").qpos[7:]
     action_scale = np.array(g1.ACTION_SCALE)
-    linvel_adr = m.sensor(g1.LOCAL_LINVEL_SENSOR).adr[0]
     gyro_adr = m.sensor(g1.GYRO_SENSOR).adr[0]
 
     @jax.jit
-    def act(lin_vel, ang_vel, quat, joint_pos, joint_vel, last_action, command):
+    def act(ang_vel, quat, joint_pos, joint_vel, last_action, command):
         obs = actor_observation(
-            lin_vel,
             ang_vel,
             projected_gravity(quat),
             joint_pos,
@@ -104,7 +102,6 @@ def main():
 
             action = np.asarray(
                 act(
-                    d.sensordata[linvel_adr : linvel_adr + 3],
                     d.sensordata[gyro_adr : gyro_adr + 3],
                     d.qpos[3:7],
                     d.qpos[7:] - default_pose,
