@@ -26,6 +26,7 @@ import mujoco
 import mujoco.viewer
 import numpy as np
 from env import LocomotionConfig, actor_observation, load_model, projected_gravity
+from terrain import Terrain
 
 from asl_rl import latest_checkpoint, load_policy
 
@@ -45,6 +46,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=str, help="Default: latest in log dir")
     parser.add_argument("--log-dir", type=str, help="Default: logs/locomotion")
+    parser.add_argument("--terrain", action="store_true", help="Play on rough terrain")
     args = parser.parse_args()
 
     repo_dir = Path(__file__).parent.parent.parent
@@ -53,8 +55,8 @@ def main():
     policy = load_policy(checkpoint_path)
     print(f"Loaded policy from {checkpoint_path}")
 
-    cfg = LocomotionConfig()
-    m = load_model(cfg.sim_dt)
+    cfg = LocomotionConfig(terrain=Terrain() if args.terrain else None)
+    m = load_model(cfg.sim_dt, cfg.terrain)
     d = mujoco.MjData(m)
     n_substeps = round(cfg.ctrl_dt / cfg.sim_dt)
 
@@ -97,6 +99,8 @@ def main():
             step_start = time.time()
             if reset_requested:
                 mujoco.mj_resetDataKeyframe(m, d, m.keyframe("home").id)
+                if cfg.terrain is not None:  # Start on top of the terrain
+                    d.qpos[2] += float(cfg.terrain.height_at(jnp.zeros(2)))
                 mujoco.mj_forward(m, d)
                 last_action, reset_requested = np.zeros(m.nu), False
 

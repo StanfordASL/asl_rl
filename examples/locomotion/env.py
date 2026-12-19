@@ -1,4 +1,4 @@
-"""Velocity-tracking locomotion for the Unitree G1 on flat ground
+"""Velocity-tracking locomotion for the Unitree G1, on flat or rough ground
 
 Based on the velocity task in MJLab
 """
@@ -12,12 +12,16 @@ import mujoco
 import numpy as np
 from flax import struct
 from mujoco import mjx
+from terrain import Terrain
 
 from asl_rl import Environment, Observation
 
 
 @dataclass(frozen=True)
 class LocomotionConfig:
+    # Rough terrain (None: flat ground). Episodes end, as timeouts, at its edge
+    terrain: Terrain | None = None
+
     # Timing (200 Hz physics, 50 Hz control, 20 s episodes)
     ctrl_dt: float = 0.02
     sim_dt: float = 0.005
@@ -70,7 +74,8 @@ class LocomotionConfig:
     # Terminations
     max_tilt: float = 1.2217  # 70 degrees
 
-    # Reset pose randomization (plus a uniformly random yaw)
+    # Reset pose randomization (plus a uniformly random yaw). On terrain, envs
+    # are spread uniformly over it instead of the xy range
     reset_xy_range: tuple[float, float] = (-0.5, 0.5)
     reset_z_range: tuple[float, float] = (0.01, 0.05)
 
@@ -103,7 +108,7 @@ class LocomotionState:
 
 
 class LocomotionEnv(Environment):
-    """Velocity-tracking locomotion for the Unitree G1 on flat ground"""
+    """Velocity-tracking locomotion for the Unitree G1, on flat or rough ground"""
 
     def __init__(
         self,
@@ -114,7 +119,7 @@ class LocomotionEnv(Environment):
         njmax: int = 300,
     ):
         self.cfg = cfg
-        model = load_model(cfg.sim_dt)
+        model = load_model(cfg.sim_dt, cfg.terrain)
         self.mjx_model = mjx.put_model(model, impl="warp")
         # Data buffers are allocated once and only their state fields are
         # overwritten on reset (allocating inside the traced reset leaks memory)
@@ -216,12 +221,15 @@ class LocomotionEnv(Environment):
 
     def _reset(self, key: jax.Array, step: jax.Array):
         cfg = self.cfg
-        keys = jax.random.split(key, 9)
+        keys = jax.random.split(key, 10)
 
         # Home pose, at a random xy offset, height offset, and yaw
         low_xyz = jnp.array([cfg.reset_xy_range[0]] * 2 + [cfg.reset_z_range[0]])
         high_xyz = jnp.array([cfg.reset_xy_range[1]] * 2 + [cfg.reset_z_range[1]])
         xyz = jax.random.uniform(keys[0], (3,), minval=low_xyz, maxval=high_xyz)
+        if cfg.terrain is not None:
+            xy = cfg.terrain.sample_xy(keys[9])
+            xyz = xyz.at[:2].set(xy).at[2].add(cfg.terrain.height_at(xy))
         yaw = jax.random.uniform(keys[1], minval=-jnp.pi, maxval=jnp.pi)
         quat = jnp.array([jnp.cos(yaw / 2), 0.0, 0.0, jnp.sin(yaw / 2)])
         qpos = self.home_qpos.at[:3].add(xyz).at[3:7].set(quat)
@@ -287,6 +295,9 @@ class LocomotionEnv(Environment):
         reasons = self._failures(data)
         terminated = jnp.any(jnp.stack(list(reasons.values())))
         truncated = step >= cfg.episode_length
+        if cfg.terrain is not None:
+            edge = cfg.terrain.size / 2 - cfg.terrain.border
+            truncated |= jnp.any(jnp.abs(data.qpos[:2]) > edge)
         terms = self._reward_terms(state, next_state)
         reward = jnp.nan_to_num(sum(terms.values()) * cfg.ctrl_dt)
         reward = jnp.clip(reward, -cfg.reward_clip, cfg.reward_clip)
@@ -333,6 +344,11 @@ class LocomotionEnv(Environment):
         # Net contact force magnitude, which follows the "found" count
         force = data.sensordata[self.contact_adrs[:, None] + np.arange(1, 4)]
         return jnp.linalg.norm(force, axis=-1)
+
+    def _ground_height(self, xy: jax.Array) -> jax.Array:
+        if self.cfg.terrain is None:
+            return jnp.zeros(xy.shape[:-1])
+        return self.cfg.terrain.height_at(xy)
 
     def _foot_vel(self, data: mjx.Data) -> jax.Array:
         # cvel is [ang, lin] about the (whole-robot) subtree CoM
@@ -425,7 +441,8 @@ class LocomotionEnv(Environment):
         moving = speed > cfg.foot_cmd_threshold
         contact = self._foot_contact(data)
         foot_speed = jnp.linalg.norm(self._foot_vel(data)[:, :2], axis=-1)
-        foot_height = data.site_xpos[self.foot_site_ids, 2]
+        foot_pos = data.site_xpos[self.foot_site_ids]
+        foot_height = foot_pos[:, 2] - self._ground_height(foot_pos[:, :2])
         foot_slip = jnp.sum(jnp.square(foot_speed) * contact)
         foot_clearance = jnp.sum(
             jnp.abs(foot_height - cfg.foot_clearance_height)
@@ -474,17 +491,22 @@ class LocomotionEnv(Environment):
 # Helpers #
 
 
-def load_model(sim_dt: float) -> mujoco.MjModel:
-    """The G1 flat-ground scene, plus foot-floor contact sensors"""
+def load_model(sim_dt: float, terrain: Terrain | None = None) -> mujoco.MjModel:
+    """The G1 scene, optionally with rough terrain, plus foot-ground contact sensors"""
     spec = mujoco.MjSpec.from_file(str(g1.SCENE_XML))
+    if terrain is not None:
+        # Sink the floor just below the terrain's flat border, so that only
+        # robots walking off the edge touch it
+        spec.geom("floor").pos[2] = -0.01
+        terrain.add_to(spec, "terrain", material="grid")
     for body in g1.FOOT_BODY_NAMES:
         spec.add_sensor(
             name=f"{body}_contact",
             type=mujoco.mjtSensor.mjSENS_CONTACT,
             objtype=mujoco.mjtObj.mjOBJ_XBODY,  # Any geom in the body's subtree
             objname=body,
-            reftype=mujoco.mjtObj.mjOBJ_GEOM,
-            refname="floor",
+            reftype=mujoco.mjtObj.mjOBJ_BODY,  # Any world geom (floor, terrain)
+            refname="world",
             intprm=[3, 3, 1],  # data="found force", reduce="netforce", num=1
         )
     model = spec.compile()
