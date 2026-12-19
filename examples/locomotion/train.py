@@ -2,6 +2,7 @@ import argparse
 from pathlib import Path
 
 from env import LocomotionConfig, LocomotionEnv
+from terrain import Terrain
 
 from asl_rl import MLP, OnPolicyRunner, PPOConfig
 from asl_rl.wandb_utils import Logger
@@ -15,6 +16,7 @@ def main():
     parser.add_argument("--num-gpus", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--log-dir", type=str, help="Default: logs/locomotion")
+    parser.add_argument("--terrain", action="store_true", help="Train on rough terrain")
     args = parser.parse_args()
 
     ppo_cfg = PPOConfig(
@@ -40,7 +42,8 @@ def main():
     )
 
     env = LocomotionEnv(
-        LocomotionConfig(), num_envs_per_device=ppo_cfg.num_envs_per_device
+        LocomotionConfig(terrain=Terrain() if args.terrain else None),
+        num_envs_per_device=ppo_cfg.num_envs_per_device,
     )
 
     actor = MLP(
