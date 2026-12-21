@@ -47,6 +47,8 @@ class LocomotionConfig:
     # Rewards: weights, and exp(-err / std^2) bandwidths
     w_track_lin_vel: float = 2.0
     w_track_ang_vel: float = 2.0
+    # Narrow yaw-rate tracking, so that small turn commands are not ignored
+    w_track_yaw_rate: float = 1.0
     w_upright: float = 1.0
     w_pose: float = 1.0
     w_action_rate: float = -0.1
@@ -60,6 +62,7 @@ class LocomotionConfig:
     w_foot_tilt: float = -1.0
     std_track_lin_vel: float = 0.5
     std_track_ang_vel: float = 0.5
+    std_track_yaw_rate: float = 0.2
     std_upright: float = 0.4472
     soft_joint_pos_limit_factor: float = 0.9
     # Command speeds (|v_xy| + |w_z|) that switch the posture reward's stds
@@ -463,6 +466,8 @@ class LocomotionEnv(Environment):
             * jnp.exp(-lin_vel_err / cfg.std_track_lin_vel**2),
             "track_ang_vel": cfg.w_track_ang_vel
             * jnp.exp(-ang_vel_err / cfg.std_track_ang_vel**2),
+            "track_yaw_rate": cfg.w_track_yaw_rate
+            * jnp.exp(-((ang_vel[2] - command[2]) ** 2) / cfg.std_track_yaw_rate**2),
             "upright": cfg.w_upright * jnp.exp(-torso_tilt / cfg.std_upright**2),
             "pose": cfg.w_pose * jnp.exp(-pose_err),
             "action_rate": cfg.w_action_rate
