@@ -52,7 +52,7 @@ Check out [examples/tracking/README.md](examples/tracking/README.md) for more in
 
 ### Humanoid Locomotion
 
-Walking on flat ground, following joystick-style velocity commands. This uses the same G1 model and `mjx-warp` setup as the tracking example, but needs no motion data, so it's the quickest way to get a humanoid policy running.
+Walking on flat ground, following joystick-style velocity commands. This uses the same G1 model and `mjx-warp` setup as the tracking example, but needs no motion data, so it's the quickest way to get a humanoid policy running. Optionally, it can also use an adversarial motion prior (AMP) to learn a more natural gait from human walking data.
 
 Check out [examples/locomotion/README.md](examples/locomotion/README.md) for more info!
 

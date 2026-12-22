@@ -1,11 +1,21 @@
 import argparse
 from pathlib import Path
 
+from demos import load_demos
 from env import LocomotionConfig, LocomotionEnv
 from terrain import Terrain
 
-from asl_rl import MLP, OnPolicyRunner, PPOConfig
+from asl_rl import AMP, MLP, AMPConfig, OnPolicyRunner, PPOConfig
 from asl_rl.wandb_utils import Logger
+
+# With AMP, the style comes from the demos instead of these hand-designed gait rewards.
+# The demos also have little fast sideways walking, so those commands are narrower
+AMP_ENV_OVERRIDES = {
+    "w_pose": 0.0,
+    "w_air_time": 0.0,
+    "w_foot_clearance": 0.0,
+    "cmd_lin_vel_y": (-0.5, 0.5),
+}
 
 
 def main():
@@ -17,7 +27,11 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--log-dir", type=str, help="Default: logs/locomotion")
     parser.add_argument("--terrain", action="store_true", help="Train on rough terrain")
+    parser.add_argument("--amp", action="store_true", help="Train with a motion prior")
+    parser.add_argument("--motion-dir", type=str, help="Retargeted LAFAN1, for --amp")
     args = parser.parse_args()
+    if args.amp and args.motion_dir is None:
+        parser.error("--amp requires --motion-dir")
 
     ppo_cfg = PPOConfig(
         num_envs=args.num_envs,
@@ -41,8 +55,12 @@ def main():
         num_devices=args.num_gpus,
     )
 
+    env_cfg = LocomotionConfig(
+        terrain=Terrain() if args.terrain else None,
+        **(AMP_ENV_OVERRIDES if args.amp else {}),
+    )
     env = LocomotionEnv(
-        LocomotionConfig(terrain=Terrain() if args.terrain else None),
+        env_cfg,
         num_envs_per_device=ppo_cfg.num_envs_per_device,
     )
 
@@ -59,6 +77,17 @@ def main():
         output_init_scale=1.0,
     )
 
+    amp = None
+    if args.amp:
+        amp = AMP(
+            # Scaled by the timestep, like the env's reward weights
+            cfg=AMPConfig(reward_scale=2.0 * env_cfg.ctrl_dt),
+            discriminator=MLP(
+                1, hidden_dims=(512, 256), activation="elu", output_init_scale=1.0
+            ),
+            demos=load_demos(args.motion_dir, env),
+        )
+
     # We'll use wandb for this example, as training takes a while
     logger = Logger(
         project="asl-rl-locomotion",
@@ -68,11 +97,14 @@ def main():
             "actor": actor.to_dict(),
             "critic": critic.to_dict(),
             "env": env.cfg,
+            "amp": amp.cfg if amp else None,
         },
     )
     repo_dir = Path(__file__).parent.parent.parent
     log_dir = args.log_dir or repo_dir / "logs" / "locomotion"
-    runner = OnPolicyRunner(env, ppo_cfg, actor, critic, log_dir=log_dir, logger=logger)
+    runner = OnPolicyRunner(
+        env, ppo_cfg, actor, critic, log_dir=log_dir, logger=logger, amp=amp
+    )
     if args.checkpoint:
         runner.load(args.checkpoint)
     runner.learn(args.iterations)

@@ -23,6 +23,20 @@ python examples/locomotion/train.py --terrain --log-dir logs/locomotion_terrain
 
 This adds a 30 x 30 m heightfield of smoothed random bumps, generated in [terrain.py](terrain.py) (see `Terrain` for the size and roughness parameters). The bumps grow from flat ground on one side to 20 cm on the other, so the policy can first learn on easy ground (without this, it never learned to turn in place). Episodes end when a robot reaches the edge of the terrain. The policy is still blind: it feels the terrain only through its body. Training runs at ~165k steps/second, so the default 20k iterations takes about 2 hours. Play back with `play.py --terrain --log-dir logs/locomotion_terrain`.
 
+### Motion prior (AMP)
+
+```
+python examples/locomotion/train.py --amp --motion-dir <YOUR_FRAX_DIRECTORY>/data/lafan1_frax --log-dir logs/locomotion_amp
+```
+
+This adds an [adversarial motion prior](https://arxiv.org/abs/2104.02180): a discriminator learns to tell the policy's transitions apart from human walking, and the policy gets a style reward for fooling it. The style reward replaces the hand-designed posture, air time, and foot clearance rewards, and sideways commands are narrowed to ±0.5 m/s, since the motions have little fast sideways walking (see `AMP_ENV_OVERRIDES` in [train.py](train.py)).
+
+The demos are walking clips from LAFAN1 (CC BY-NC-ND 4.0), retargeted to the G1 with [frax](https://github.com/StanfordASL/frax) (see the [tracking example](../tracking/README.md) for how to get these). The clips and time ranges are listed in [demos.py](demos.py), and mirrored copies are added to match the symmetry loss.
+
+The first thing to tune is `reward_scale` in `AMPConfig`. The logged returns only include the task rewards, and `amp/style_reward` (from 0 to 1) is logged separately.
+
+To use AMP in your own env, implement `amp_observation(state, next_state)`, and pass an `AMP` (config, discriminator, and demos) to the `OnPolicyRunner`. The demos are an array of the same features, with one row per transition.
+
 ## Playback
 
 ```

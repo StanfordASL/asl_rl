@@ -162,6 +162,7 @@ class LocomotionEnv(Environment):
         # Left-right mirroring: swap each joint with its counterpart, and flip
         # the sign of roll and yaw joints (pitch joints are unchanged)
         joints = [model.joint(i).name for i in range(1, model.njnt)]
+        self.joint_names = joints
         self.mirror_perm = np.array([joints.index(mirror_name(j)) for j in joints])
         self.mirror_sign = np.array(
             [-1.0 if "roll" in j or "yaw" in j else 1.0 for j in joints]
@@ -212,6 +213,22 @@ class LocomotionEnv(Environment):
             ]
         )
         return Observation(actor=mirror_actor(obs.actor), critic=critic)
+
+    def amp_observation(
+        self, state: LocomotionState, next_state: LocomotionState
+    ) -> jax.Array:
+        return amp_features(state.data.qpos, next_state.data.qpos, self.cfg.ctrl_dt)
+
+    def mirror_amp_features(self, features: jax.Array) -> jax.Array:
+        gravity, ang_vel, pos, vel = jnp.split(features, np.cumsum([3, 3, self.nu]))
+        return jnp.concatenate(
+            [
+                gravity * jnp.array([1.0, -1.0, 1.0]),
+                ang_vel * jnp.array([-1.0, 1.0, -1.0]),
+                self.mirror_action(pos),
+                self.mirror_action(vel),
+            ]
+        )
 
     def reset(self, key: jax.Array, ctx=None) -> tuple[Observation, LocomotionState]:
         # Stagger the initial episode phase so that envs don't all time out at once
@@ -545,6 +562,25 @@ def actor_observation(
             last_action,
             command,
         ]
+    )
+
+
+def amp_features(qpos: jax.Array, next_qpos: jax.Array, dt: float) -> jax.Array:
+    """What the AMP discriminator sees of a transition, for both sim and motion data
+
+    Everything is derived from qpos, so that sim and motion data cannot be told apart
+    by how their velocities were computed. The base linear velocity is left out, since
+    the tracking rewards should decide how fast to move
+    """
+    quat, next_quat = qpos[3:7], next_qpos[3:7]
+    w1, xyz1, w2, xyz2 = quat[0], quat[1:], next_quat[0], next_quat[1:]
+    # Relative rotation (conj(quat) * next_quat), for the body-frame angular velocity
+    rel_w = w1 * w2 + jnp.dot(xyz1, xyz2)
+    rel_xyz = w1 * xyz2 - w2 * xyz1 - jnp.cross(xyz1, xyz2)
+    ang_vel = 2.0 * jnp.where(rel_w < 0.0, -1.0, 1.0) * rel_xyz / dt  # small angle
+    joint_vel = (next_qpos[7:] - qpos[7:]) / dt
+    return jnp.concatenate(
+        [projected_gravity(next_quat), ang_vel, next_qpos[7:], joint_vel]
     )
 
 

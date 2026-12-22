@@ -64,6 +64,11 @@ class Environment:
         # env's symmetry plane. See also: mirror_observation
         raise NotImplementedError
 
+    def amp_observation(self, state: State, next_state: State) -> jax.Array:
+        # (Optional, for AMP) Discriminator features for one transition, matching
+        # those of the demos. next_state is always from the same episode as state
+        raise NotImplementedError
+
     @property
     def obs_normalization_mask(self) -> Observation | None:
         # (Optional) Which obs dims to normalize when obs normalization is enabled:
@@ -81,15 +86,32 @@ def _has_where(x: Any) -> bool:
 
 
 def step_with_autoreset(
-    env: Environment, key: jax.Array, state: State, action: jax.Array, ctx=None
-) -> tuple[Observation, State, float, bool, bool, dict[str, Any], Observation]:
+    env: Environment,
+    key: jax.Array,
+    state: State,
+    action: jax.Array,
+    ctx=None,
+    use_amp: bool = False,
+) -> tuple[
+    Observation,
+    State,
+    float,
+    bool,
+    bool,
+    dict[str, Any],
+    Observation,
+    jax.Array | None,
+]:
     # Starts a new episode (via reset_from) whenever one ends. The returned obs is
-    # then the first obs of the next episode, so the pre-reset obs is also returned
-    # (last), for bootstrapping the value of truncated episodes
+    # then the first obs of the next episode, so the pre-reset obs is also returned,
+    # for bootstrapping the value of truncated episodes
     reset_key, step_key = jax.random.split(key)
     step_obs, step_state, reward, terminated, truncated, info = env.step(
         step_key, state, action, ctx
     )
+
+    # AMP features come from the true next state, before any reset
+    amp_obs = env.amp_observation(state, step_state) if use_amp else None
 
     # Reset whenever the episode ends, for either reason
     done = jnp.logical_or(terminated, truncated)
@@ -106,7 +128,7 @@ def step_with_autoreset(
     next_obs = jax.tree.map(where_done, reset_obs, step_obs, is_leaf=_has_where)
     next_state = jax.tree.map(where_done, reset_state, step_state, is_leaf=_has_where)
 
-    return next_obs, next_state, reward, terminated, truncated, info, step_obs
+    return next_obs, next_state, reward, terminated, truncated, info, step_obs, amp_obs
 
 
 def check_mirror(env: Environment, key: jax.Array) -> None:
