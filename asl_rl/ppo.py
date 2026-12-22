@@ -38,7 +38,7 @@ class Transition(NamedTuple):
     reward: jax.Array  # (num_envs,)
     terminated: jax.Array  # (num_envs,)
     truncated: jax.Array  # (num_envs,)
-    bootstrap_value: jax.Array  # (num_envs,) V(s_{t+1}) before any reset
+    next_value: jax.Array  # (num_envs,) V(s_{t+1}), from the pre-reset obs
     info: dict[str, jax.Array]  # for logging only (not used by PPO)
 
 
@@ -60,34 +60,21 @@ def calculate_gae(
     values: jax.Array,  # (num_steps, num_envs)
     terminated: jax.Array,  # (num_steps, num_envs)
     truncated: jax.Array,  # (num_steps, num_envs)
-    bootstrap_values: jax.Array,  # (num_steps, num_envs) V(s_{t+1}) before any reset
-    last_val: jax.Array,  # (num_envs,) value of the observation after the rollout
+    next_values: jax.Array,  # (num_steps, num_envs) V(s_{t+1}), from the pre-reset obs
     gamma: float,
     lam: float,
 ) -> tuple[jax.Array, jax.Array]:
-    # Bootstrap truncated (not terminated) episodes with V(s_{t+1}) of the pre-reset
-    # obs, in advance of GAE zeroing the next value at the end of an episode
-    truncations = jnp.logical_and(truncated, jnp.logical_not(terminated)).astype(
-        rewards.dtype
-    )
-    bootstrapped_rewards = rewards + gamma * bootstrap_values * truncations
-    dones = jnp.logical_or(terminated, truncated)
+    not_terminated = 1.0 - terminated.astype(rewards.dtype)
+    not_dones = 1.0 - jnp.logical_or(terminated, truncated).astype(rewards.dtype)
+    deltas = rewards + gamma * not_terminated * next_values - values
 
-    def _gae_step(carry, x):
-        gae, next_value = carry
-        reward, value, done = x
-        delta = reward + gamma * next_value * (1.0 - done) - value
-        gae = delta + gamma * lam * (1.0 - done) * gae
-        # This scan is run in reverse, so value -> next_value for the next step
-        return (gae, value), gae
+    def _gae_step(gae, x):
+        delta, not_done = x
+        gae = delta + gamma * lam * not_done * gae
+        return gae, gae
 
-    init_carry = (jnp.zeros_like(last_val), last_val)  # (gae, next_value)
-    xs = (bootstrapped_rewards, values, dones)
     _, advantages = jax.lax.scan(
-        _gae_step,
-        init_carry,
-        xs,
-        reverse=True,
+        _gae_step, jnp.zeros_like(deltas[0]), (deltas, not_dones), reverse=True
     )
     value_targets = advantages + values
     return advantages, value_targets
@@ -311,23 +298,17 @@ def update(
     train_state: TrainState,
     normalizer: Normalizer,
     rollout: Transition,
-    next_obs: Observation,
     key: jax.Array,
     cfg: PPOConfig,
     mirror_observation_fn: Callable | None = None,
     mirror_action_fn: Callable | None = None,
 ) -> tuple[TrainState, Normalizer, dict[str, jax.Array]]:
-    norm_next_obs = normalizer.normalize(next_obs)
-    _, _, last_val = train_state.apply_fn(
-        {"params": train_state.params}, norm_next_obs.actor, norm_next_obs.critic
-    )
     advantages, value_targets = calculate_gae(
         rewards=rollout.reward,
         values=rollout.policy_output.value,
         terminated=rollout.terminated,
         truncated=rollout.truncated,
-        bootstrap_values=rollout.bootstrap_value,
-        last_val=last_val,
+        next_values=rollout.next_value,
         gamma=cfg.gamma,
         lam=cfg.lam,
     )

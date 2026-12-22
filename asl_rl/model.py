@@ -66,5 +66,8 @@ class ActorCritic(nn.Module):
             (self.action_dim,),
         )
         action_std = jnp.broadcast_to(jnp.exp(log_std), action_mean.shape)
-        value = jnp.squeeze(self.critic(critic_obs), axis=-1)
-        return action_mean, action_std, value
+        return action_mean, action_std, self.value(critic_obs)
+
+    def value(self, critic_obs: jax.Array) -> jax.Array:
+        # Critic only, e.g. via apply_fn(variables, critic_obs, method="value")
+        return jnp.squeeze(self.critic(critic_obs), axis=-1)

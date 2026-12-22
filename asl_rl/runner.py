@@ -206,7 +206,6 @@ class OnPolicyRunner:
             runner_state.train_state,
             runner_state.normalizer,
             rollout,
-            next_obs,
             update_key,
             self.cfg,
             mirror_observation_fn=self.env.mirror_observation,
@@ -394,12 +393,11 @@ def _collect_rollout(
         next_obs, next_env_state, reward, terminated, truncated, info, pre_reset_obs = (
             step_fn(keys_step, env_state, policy_output.action, ctx)
         )
-        # Value of the pre-reset obs, for bootstrapping truncated episodes
-        norm_pre_reset_obs = normalizer.normalize(pre_reset_obs)
-        _, _, bootstrap_value = train_state.apply_fn(
+        # V(s_{t+1}) of the pre-reset obs, for bootstrapping the GAE
+        next_value = train_state.apply_fn(
             {"params": train_state.params},
-            norm_pre_reset_obs.actor,
-            norm_pre_reset_obs.critic,
+            normalizer.normalize(pre_reset_obs).critic,
+            method="value",
         )
 
         # Running stats for the episode, and zero out envs that reset
@@ -417,7 +415,7 @@ def _collect_rollout(
             reward=reward,
             terminated=terminated,
             truncated=truncated,
-            bootstrap_value=bootstrap_value,
+            next_value=next_value,
             obs=obs,
             info=info,
         )
