@@ -2,20 +2,11 @@ import argparse
 from pathlib import Path
 
 from demos import load_demos
-from env import LocomotionConfig, LocomotionEnv
+from env import AMPLocomotionConfig, LocomotionConfig, LocomotionEnv
 from terrain import Terrain
 
 from asl_rl import AMP, MLP, AMPConfig, OnPolicyRunner, PPOConfig
 from asl_rl.wandb_utils import Logger
-
-# With AMP, the style comes from the demos instead of these hand-designed gait rewards.
-# The demos also have little fast sideways walking, so those commands are narrower
-AMP_ENV_OVERRIDES = {
-    "w_pose": 0.0,
-    "w_air_time": 0.0,
-    "w_foot_clearance": 0.0,
-    "cmd_lin_vel_y": (-0.5, 0.5),
-}
 
 
 def main():
@@ -55,10 +46,8 @@ def main():
         num_devices=args.num_gpus,
     )
 
-    env_cfg = LocomotionConfig(
-        terrain=Terrain() if args.terrain else None,
-        **(AMP_ENV_OVERRIDES if args.amp else {}),
-    )
+    config_cls = AMPLocomotionConfig if args.amp else LocomotionConfig
+    env_cfg = config_cls(terrain=Terrain() if args.terrain else None)
     env = LocomotionEnv(env_cfg, num_envs_per_device=ppo_cfg.num_envs_per_device)
 
     actor = MLP(

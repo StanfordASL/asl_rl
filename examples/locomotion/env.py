@@ -94,6 +94,19 @@ class LocomotionConfig:
     reward_clip: float = 100.0
 
 
+@dataclass(frozen=True)
+class AMPLocomotionConfig(LocomotionConfig):
+    """Changes to the defaults when training with a motion prior (AMP)"""
+
+    # The demos have little fast sideways walking
+    cmd_lin_vel_y: tuple[float, float] = (-0.5, 0.5)
+
+    # The style comes from the demos, instead of hand-designed gait rewards
+    w_pose: float = 0.0
+    w_foot_clearance: float = 0.0
+    w_air_time: float = 0.0
+
+
 @struct.dataclass
 class LocomotionState:
     data: mjx.Data

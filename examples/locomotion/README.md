@@ -29,7 +29,7 @@ This adds a 30 x 30 m heightfield of smoothed random bumps, generated in [terrai
 python examples/locomotion/train.py --amp --motion-dir <YOUR_FRAX_DIRECTORY>/data/lafan1_frax --log-dir logs/locomotion_amp
 ```
 
-This adds an [adversarial motion prior](https://arxiv.org/abs/2104.02180): a discriminator learns to tell the policy's transitions apart from human walking, and the policy gets a style reward for fooling it. The style reward replaces the hand-designed posture, air time, and foot clearance rewards, and sideways commands are narrowed to ±0.5 m/s, since the motions have little fast sideways walking (see `AMP_ENV_OVERRIDES` in [train.py](train.py)).
+This adds an [adversarial motion prior](https://arxiv.org/abs/2104.02180): a discriminator learns to tell the policy's transitions apart from human walking, and the policy gets a style reward for fooling it. The style reward replaces the hand-designed posture, air time, and foot clearance rewards, and sideways commands are narrowed to ±0.5 m/s, since the motions have little fast sideways walking (see `AMPLocomotionConfig` in [env.py](env.py)).
 
 The demos are walking clips from LAFAN1 (CC BY-NC-ND 4.0), retargeted to the G1 with [frax](https://github.com/StanfordASL/frax) (see the [tracking example](../tracking/README.md) for how to get these). The clips and time ranges are listed in [demos.py](demos.py), and mirrored copies are added to match the symmetry loss.
 
