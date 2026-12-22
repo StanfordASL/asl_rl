@@ -36,10 +36,12 @@ def load_demos(
         q = q[round(start * fps) : round(end * fps)]
         gravity = jax.vmap(projected_gravity)(jnp.asarray(q[:, 3:7]))
         joint_pos = q[:, [7 + names.index(n) for n in env.joint_names]]
-        poses = jnp.concatenate([gravity, joint_pos - env.default_pose], axis=1)
+        amp_poses = jnp.concatenate([gravity, joint_pos - env.default_pose], axis=1)
         # Human walking is not perfectly symmetric, but the policy should be
-        for p in (poses, jax.vmap(env.mirror_amp_pose)(poses)):
-            # The features only use finite differences, so there is no need to
-            # resample the motion to the control rate
-            demos.append(jax.vmap(amp_features, (0, 0, None))(p[:-1], p[1:], 1 / fps))
+        mirrored_poses = jax.vmap(env.mirror_amp_pose)(amp_poses)
+        # The features only use finite differences, so there is no need to resample
+        # the motion to the control rate
+        vmap_features = jax.vmap(amp_features, in_axes=(0, 0, None))
+        for x in (amp_poses, mirrored_poses):
+            demos.append(vmap_features(x[:-1], x[1:], 1 / fps))
     return jnp.concatenate(demos)

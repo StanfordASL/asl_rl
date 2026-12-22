@@ -217,11 +217,11 @@ class LocomotionEnv(Environment):
     def amp_observation(self, obs: Observation, next_obs: Observation) -> jax.Array:
         # The projected gravity and joint positions are adjacent in the critic obs,
         # after the base linear and angular velocities
-        pose = slice(6, 9 + self.nu)
-        return amp_features(obs.critic[pose], next_obs.critic[pose], self.cfg.ctrl_dt)
+        amp_pose, next_amp_pose = (o.critic[6 : 9 + self.nu] for o in (obs, next_obs))
+        return amp_features(amp_pose, next_amp_pose, self.cfg.ctrl_dt)
 
-    def mirror_amp_pose(self, pose: jax.Array) -> jax.Array:
-        gravity, joint_pos = pose[:3], pose[3:]
+    def mirror_amp_pose(self, amp_pose: jax.Array) -> jax.Array:
+        gravity, joint_pos = amp_pose[:3], amp_pose[3:]
         return jnp.concatenate(
             [gravity * jnp.array([1.0, -1.0, 1.0]), self.mirror_action(joint_pos)]
         )
@@ -561,15 +561,15 @@ def actor_observation(
     )
 
 
-def amp_features(pose: jax.Array, next_pose: jax.Array, dt: float) -> jax.Array:
+def amp_features(amp_pose: jax.Array, next_amp_pose: jax.Array, dt: float) -> jax.Array:
     """What the AMP discriminator sees of a transition, for both sim and motion data
 
-    A pose is the projected gravity, then the joint positions relative to the default.
+    An AMP pose is the projected gravity, then the joint positions relative to the default.
     Rates are finite differences, so that sim and motion data cannot be told apart by
     how their velocities were computed. The base linear velocity and yaw rate are left
     out, since the tracking rewards should decide how fast to move
     """
-    return jnp.concatenate([next_pose, (next_pose - pose) / dt])
+    return jnp.concatenate([next_amp_pose, (next_amp_pose - amp_pose) / dt])
 
 
 def projected_gravity(quat: jax.Array) -> jax.Array:

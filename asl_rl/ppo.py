@@ -40,7 +40,7 @@ class Transition(NamedTuple):
     truncated: jax.Array  # (num_envs,)
     next_value: jax.Array  # (num_envs,) V(s_{t+1}), from the pre-reset obs
     info: dict[str, jax.Array]  # for logging only (not used by PPO)
-    amp_obs: jax.Array | None = None  # for the AMP style reward. None if disabled
+    amp_obs: jax.Array | None = None  # for AMP (not used by PPO). None if disabled
 
 
 class Batch(NamedTuple):

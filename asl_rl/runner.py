@@ -14,7 +14,7 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
 from asl_rl import ppo
-from asl_rl.amp import AMP, AMPState, init_amp, style_reward, update_discriminator
+from asl_rl.amp import AMP, AMPState, style_reward, update_discriminator
 from asl_rl.config import PPOConfig
 from asl_rl.env import (
     DEVICE_AXIS,
@@ -49,7 +49,7 @@ class RunnerState(NamedTuple):
     obs: Observation
     episode_stats: EpisodeStats
     key: jax.Array
-    amp_state: AMPState | None = None  # None if AMP is disabled
+    amp_state: AMPState | None = None  # None if disabled
 
 
 RUNNER_STATE_PARTITION_SPECS = RunnerState(
@@ -72,7 +72,7 @@ class OnPolicyRunner:
         critic: nn.Module,
         log_dir: str | os.PathLike,
         logger: Any = None,  # anything with log(data, step) and save(path)
-        amp: AMP | None = None,  # Optional motion prior
+        amp: AMP | None = None,  # motion prior. None if disabled
     ):
         self.cfg = cfg
         self.log_dir = str(log_dir)
@@ -95,11 +95,8 @@ class OnPolicyRunner:
         # Handle replications
         replicate_attrs(env, self.replicated)
         self.env_ctx = jax.device_put(env.context(), self.replicated)
-
-        self.amp_demos = None
-        if amp is not None:
-            demos = jnp.asarray(amp.demos, jnp.float32)
-            self.amp_demos = jax.device_put(demos, self.replicated)
+        amp_demos = tree_to_float32(amp.demos) if amp is not None else None
+        self.amp_demos = jax.device_put(amp_demos, self.replicated)
 
         # Seed / keys
         self.key = jax.random.PRNGKey(self.cfg.seed)
@@ -161,11 +158,12 @@ class OnPolicyRunner:
             enabled=self.cfg.obs_normalization,
             mask=env.obs_normalization_mask,
         )
+
         self.amp_state = None
         if amp is not None:
             _check_amp_shapes(env, amp, obs_template)
             self.key, amp_key = jax.random.split(self.key)
-            self.amp_state = init_amp(amp, amp_key)
+            self.amp_state = AMPState.create(amp, amp_key)
 
         self.current_learning_iteration = 0
 
@@ -216,23 +214,30 @@ class OnPolicyRunner:
                 num_steps=self.cfg.num_steps_per_env,
                 num_envs=self.cfg.num_envs_per_device,
                 ctx=ctx,
-                amp_observation_fn=self.env.amp_observation if self.amp else None,
+                amp_observation_fn=(
+                    self.env.amp_observation if self.amp is not None else None
+                ),
             )
         )
 
-        # AMP: add the style reward for PPO, then update the discriminator. Note that
-        # the logged rewards and returns are for the task only
-        ppo_rollout, amp_state, amp_metrics = rollout, runner_state.amp_state, {}
+        # Style reward (for PPO only: logged returns are task-only) and AMP update
+        ppo_rollout = rollout
+        new_amp_state = runner_state.amp_state
+        amp_metrics = {}
         if self.amp is not None:
             update_key, amp_key = jax.random.split(update_key)
-            style = style_reward(amp_state, rollout.amp_obs)
+            style_rewards = style_reward(runner_state.amp_state, rollout.amp_obs)
             ppo_rollout = rollout._replace(
-                reward=rollout.reward + self.amp.cfg.reward_scale * style
+                reward=rollout.reward + self.amp.cfg.reward_scale * style_rewards
             )
-            amp_state, amp_metrics = update_discriminator(
-                amp_state, rollout.amp_obs, amp_demos, amp_key, self.amp.cfg
+            new_amp_state, amp_metrics = update_discriminator(
+                runner_state.amp_state,
+                rollout.amp_obs,
+                amp_demos,
+                amp_key,
+                self.amp.cfg,
             )
-            amp_metrics["amp/style_reward"] = jnp.mean(style)
+            amp_metrics["amp/style_reward"] = jnp.mean(style_rewards)
 
         # PPO update (advantages, then minibatch SGD) and normalizer update
         new_train_state, new_normalizer, update_metrics = ppo.update(
@@ -255,7 +260,7 @@ class OnPolicyRunner:
             obs=next_obs,
             episode_stats=next_episode_stats,
             key=next_key,
-            amp_state=amp_state,
+            amp_state=new_amp_state,
         )
         return next_runner_state, all_metrics
 
@@ -275,7 +280,7 @@ class OnPolicyRunner:
         )
         self.key, training_key = jax.random.split(self.key)
 
-        # Replicate params / optimizer / normalizer state / key across the mesh.
+        # Replicate params / optimizer / normalizer / AMP state / key across the mesh.
         train_state, normalizer, amp_state = jax.tree.map(
             jnp.copy, (self.train_state, self.normalizer, self.amp_state)
         )
@@ -453,7 +458,7 @@ def _collect_rollout(
             method="value",
         )
 
-        # Style features, also from the pre-reset obs so they never span two episodes
+        # AMP features, also from the pre-reset obs so they never span two episodes
         amp_obs = None
         if amp_observation_fn is not None:
             amp_obs = jax.vmap(amp_observation_fn)(obs, pre_reset_obs)

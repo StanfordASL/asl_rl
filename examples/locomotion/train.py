@@ -59,10 +59,7 @@ def main():
         terrain=Terrain() if args.terrain else None,
         **(AMP_ENV_OVERRIDES if args.amp else {}),
     )
-    env = LocomotionEnv(
-        env_cfg,
-        num_envs_per_device=ppo_cfg.num_envs_per_device,
-    )
+    env = LocomotionEnv(env_cfg, num_envs_per_device=ppo_cfg.num_envs_per_device)
 
     actor = MLP(
         env.action_dim,
@@ -83,7 +80,10 @@ def main():
             # Scaled by the timestep, like the env's reward weights
             cfg=AMPConfig(reward_scale=2.0 * env_cfg.ctrl_dt),
             discriminator=MLP(
-                1, hidden_dims=(512, 256), activation="elu", output_init_scale=1.0
+                1,
+                hidden_dims=(512, 256),
+                activation="elu",
+                output_init_scale=1.0,
             ),
             demos=load_demos(args.motion_dir, env),
         )
@@ -97,7 +97,8 @@ def main():
             "actor": actor.to_dict(),
             "critic": critic.to_dict(),
             "env": env.cfg,
-            "amp": amp.cfg if amp else None,
+            "amp": amp.cfg if amp is not None else None,
+            "discriminator": (amp.discriminator.to_dict() if amp is not None else None),
         },
     )
     repo_dir = Path(__file__).parent.parent.parent
