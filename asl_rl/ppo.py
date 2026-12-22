@@ -38,7 +38,7 @@ class Transition(NamedTuple):
     reward: jax.Array  # (num_envs,)
     terminated: jax.Array  # (num_envs,)
     truncated: jax.Array  # (num_envs,)
-    next_value: jax.Array  # (num_envs,) V(s_{t+1}), from the pre-reset obs
+    next_obs: Observation  # raw obs after the step, before any autoreset
     info: dict[str, jax.Array]  # for logging only (not used by PPO)
 
 
@@ -303,12 +303,17 @@ def update(
     mirror_observation_fn: Callable | None = None,
     mirror_action_fn: Callable | None = None,
 ) -> tuple[TrainState, Normalizer, dict[str, jax.Array]]:
+    next_values = train_state.apply_fn(
+        {"params": train_state.params},
+        normalizer.normalize(rollout.next_obs).critic,
+        method="value",
+    )
     advantages, value_targets = calculate_gae(
         rewards=rollout.reward,
         values=rollout.policy_output.value,
         terminated=rollout.terminated,
         truncated=rollout.truncated,
-        next_values=rollout.next_value,
+        next_values=next_values,
         gamma=cfg.gamma,
         lam=cfg.lam,
     )

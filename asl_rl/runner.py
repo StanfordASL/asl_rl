@@ -393,12 +393,6 @@ def _collect_rollout(
         next_obs, next_env_state, reward, terminated, truncated, info, pre_reset_obs = (
             step_fn(keys_step, env_state, policy_output.action, ctx)
         )
-        # V(s_{t+1}) of the pre-reset obs, for bootstrapping the GAE
-        next_value = train_state.apply_fn(
-            {"params": train_state.params},
-            normalizer.normalize(pre_reset_obs).critic,
-            method="value",
-        )
 
         # Running stats for the episode, and zero out envs that reset
         stats = EpisodeStats(
@@ -415,7 +409,7 @@ def _collect_rollout(
             reward=reward,
             terminated=terminated,
             truncated=truncated,
-            next_value=next_value,
+            next_obs=pre_reset_obs,
             obs=obs,
             info=info,
         )
