@@ -35,7 +35,7 @@ The demos are walking clips from LAFAN1 (CC BY-NC-ND 4.0), retargeted to the G1 
 
 The first thing to tune is `reward_scale` in `AMPConfig`. The logged returns only include the task rewards, and `amp/style_reward` (from 0 to 1) is logged separately.
 
-To use AMP in your own env, implement `amp_observation(state, next_state)`, and pass an `AMP` (config, discriminator, and demos) to the `OnPolicyRunner`. The demos are an array of the same features, with one row per transition.
+To use AMP in your own env, implement `amp_observation(obs, next_obs)`, and pass an `AMP` (config, discriminator, and demos) to the `OnPolicyRunner`. The demos are an array of the same features, with one row per transition.
 
 ## Playback
 

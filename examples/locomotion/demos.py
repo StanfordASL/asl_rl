@@ -11,7 +11,7 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import numpy as np
-from env import LocomotionEnv, amp_features
+from env import LocomotionEnv, amp_features, projected_gravity
 
 # Clip name -> (start, end) in seconds. These ranges skip the T-poses at the start
 # and end of each clip, and the end of walk1_subject1, with arms held out sideways
@@ -34,13 +34,12 @@ def load_demos(
             q, fps = f["q"], float(f["fps"])
             names = [str(n) for n in f["joint_names"]]
         q = q[round(start * fps) : round(end * fps)]
-        joints = q[:, [7 + names.index(n) for n in env.joint_names]]
-        q = jnp.asarray(np.concatenate([q[:, :7], joints], axis=1), jnp.float32)
-        # The features only use finite differences, so there is no need to resample
-        # the motion to the control rate
-        demos.append(
-            jax.vmap(amp_features, in_axes=(0, 0, None))(q[:-1], q[1:], 1 / fps)
-        )
-    demos = jnp.concatenate(demos)
-    # Human walking is not perfectly symmetric, but the policy should be
-    return jnp.concatenate([demos, jax.vmap(env.mirror_amp_features)(demos)])
+        gravity = jax.vmap(projected_gravity)(jnp.asarray(q[:, 3:7]))
+        joint_pos = q[:, [7 + names.index(n) for n in env.joint_names]]
+        poses = jnp.concatenate([gravity, joint_pos - env.default_pose], axis=1)
+        # Human walking is not perfectly symmetric, but the policy should be
+        for p in (poses, jax.vmap(env.mirror_amp_pose)(poses)):
+            # The features only use finite differences, so there is no need to
+            # resample the motion to the control rate
+            demos.append(jax.vmap(amp_features, (0, 0, None))(p[:-1], p[1:], 1 / fps))
+    return jnp.concatenate(demos)

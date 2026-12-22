@@ -1,6 +1,7 @@
 import os
 import pickle
 import time
+from collections.abc import Callable
 from typing import Any, NamedTuple
 
 import flax.linen as nn
@@ -130,9 +131,7 @@ class OnPolicyRunner:
         probe_keys = jax.device_put(
             jax.random.split(probe_key, self.cfg.num_envs), self.sharded
         )
-        batch_obs, batch_state = jax.eval_shape(
-            self._jit_reset, probe_keys, self.env_ctx
-        )
+        batch_obs, _ = jax.eval_shape(self._jit_reset, probe_keys, self.env_ctx)
         obs_template = jax.tree.map(
             lambda x: jnp.zeros(x.shape[1:], x.dtype), batch_obs
         )
@@ -164,7 +163,7 @@ class OnPolicyRunner:
         )
         self.amp_state = None
         if amp is not None:
-            _check_amp_shapes(env, amp, batch_state)
+            _check_amp_shapes(env, amp, obs_template)
             self.key, amp_key = jax.random.split(self.key)
             self.amp_state = init_amp(amp, amp_key)
 
@@ -186,28 +185,17 @@ class OnPolicyRunner:
     def _vectorized_step(
         self, keys: jax.Array, state: State, action: jax.Array, ctx=None
     ) -> tuple[
-        Observation,
-        State,
-        jax.Array,
-        jax.Array,
-        jax.Array,
-        dict[str, Any],
-        Observation,
-        jax.Array | None,
+        Observation, State, jax.Array, jax.Array, jax.Array, dict[str, Any], Observation
     ]:
         def step(key, state, action, ctx):
-            return step_with_autoreset(
-                self.env, key, state, action, ctx, use_amp=self.amp is not None
-            )
+            return step_with_autoreset(self.env, key, state, action, ctx)
 
         vmap_step = jax.vmap(step, in_axes=(0, 0, 0, None), axis_name=ENV_AXIS)
-        obs, state, reward, terminated, truncated, info, pre_reset_obs, amp_obs = (
-            vmap_step(keys, state, action, ctx)
+        obs, state, reward, terminated, truncated, info, pre_reset_obs = vmap_step(
+            keys, state, action, ctx
         )
-        obs, reward, pre_reset_obs, amp_obs = tree_to_float32(
-            (obs, reward, pre_reset_obs, amp_obs)
-        )
-        return obs, state, reward, terminated, truncated, info, pre_reset_obs, amp_obs
+        obs, reward, pre_reset_obs = tree_to_float32((obs, reward, pre_reset_obs))
+        return obs, state, reward, terminated, truncated, info, pre_reset_obs
 
     def _update_step(self, runner_state: RunnerState, ctx, amp_demos=None):
         next_key, local_key = jax.random.split(runner_state.key)
@@ -228,6 +216,7 @@ class OnPolicyRunner:
                 num_steps=self.cfg.num_steps_per_env,
                 num_envs=self.cfg.num_envs_per_device,
                 ctx=ctx,
+                amp_observation_fn=self.env.amp_observation if self.amp else None,
             )
         )
 
@@ -442,6 +431,7 @@ def _collect_rollout(
     num_steps: int,
     num_envs: int,
     ctx: Any,
+    amp_observation_fn: Callable | None = None,
 ) -> tuple[tuple[Any, Observation, EpisodeStats], ppo.Transition, EpisodeStats]:
 
     def _env_step(carry, step_key):
@@ -453,22 +443,20 @@ def _collect_rollout(
 
         # Environment step
         keys_step = jax.random.split(env_key, num_envs)
-        (
-            next_obs,
-            next_env_state,
-            reward,
-            terminated,
-            truncated,
-            info,
-            pre_reset_obs,
-            amp_obs,
-        ) = step_fn(keys_step, env_state, policy_output.action, ctx)
+        next_obs, next_env_state, reward, terminated, truncated, info, pre_reset_obs = (
+            step_fn(keys_step, env_state, policy_output.action, ctx)
+        )
         # V(s_{t+1}) of the pre-reset obs, for bootstrapping the GAE
         next_value = train_state.apply_fn(
             {"params": train_state.params},
             normalizer.normalize(pre_reset_obs).critic,
             method="value",
         )
+
+        # Style features, also from the pre-reset obs so they never span two episodes
+        amp_obs = None
+        if amp_observation_fn is not None:
+            amp_obs = jax.vmap(amp_observation_fn)(obs, pre_reset_obs)
 
         # Running stats for the episode, and zero out envs that reset
         stats = EpisodeStats(
@@ -541,11 +529,11 @@ def _check_actor_critic_shapes(
     assert value.shape == (1,)
 
 
-def _check_amp_shapes(env: Environment, amp: AMP, batch_state: State) -> None:
-    amp_obs = jax.eval_shape(jax.vmap(env.amp_observation), batch_state, batch_state)
-    if amp.demos.ndim != 2 or amp_obs.shape[1:] != amp.demos.shape[1:]:
+def _check_amp_shapes(env: Environment, amp: AMP, obs: Observation) -> None:
+    amp_obs = jax.eval_shape(env.amp_observation, obs, obs)
+    if amp.demos.ndim != 2 or amp_obs.shape != amp.demos.shape[1:]:
         raise ValueError(
-            f"The env's AMP observations have shape {amp_obs.shape[1:]}, "
+            f"The env's AMP observations have shape {amp_obs.shape}, "
             f"but the demos have shape {amp.demos.shape} (expected (num_transitions, dim))"
         )
     key = jax.random.PRNGKey(0)

@@ -214,20 +214,16 @@ class LocomotionEnv(Environment):
         )
         return Observation(actor=mirror_actor(obs.actor), critic=critic)
 
-    def amp_observation(
-        self, state: LocomotionState, next_state: LocomotionState
-    ) -> jax.Array:
-        return amp_features(state.data.qpos, next_state.data.qpos, self.cfg.ctrl_dt)
+    def amp_observation(self, obs: Observation, next_obs: Observation) -> jax.Array:
+        # The projected gravity and joint positions are adjacent in the critic obs,
+        # after the base linear and angular velocities
+        pose = slice(6, 9 + self.nu)
+        return amp_features(obs.critic[pose], next_obs.critic[pose], self.cfg.ctrl_dt)
 
-    def mirror_amp_features(self, features: jax.Array) -> jax.Array:
-        gravity, ang_vel, pos, vel = jnp.split(features, np.cumsum([3, 3, self.nu]))
+    def mirror_amp_pose(self, pose: jax.Array) -> jax.Array:
+        gravity, joint_pos = pose[:3], pose[3:]
         return jnp.concatenate(
-            [
-                gravity * jnp.array([1.0, -1.0, 1.0]),
-                ang_vel * jnp.array([-1.0, 1.0, -1.0]),
-                self.mirror_action(pos),
-                self.mirror_action(vel),
-            ]
+            [gravity * jnp.array([1.0, -1.0, 1.0]), self.mirror_action(joint_pos)]
         )
 
     def reset(self, key: jax.Array, ctx=None) -> tuple[Observation, LocomotionState]:
@@ -565,23 +561,15 @@ def actor_observation(
     )
 
 
-def amp_features(qpos: jax.Array, next_qpos: jax.Array, dt: float) -> jax.Array:
+def amp_features(pose: jax.Array, next_pose: jax.Array, dt: float) -> jax.Array:
     """What the AMP discriminator sees of a transition, for both sim and motion data
 
-    Everything is derived from qpos, so that sim and motion data cannot be told apart
-    by how their velocities were computed. The base linear velocity is left out, since
-    the tracking rewards should decide how fast to move
+    A pose is the projected gravity, then the joint positions relative to the default.
+    Rates are finite differences, so that sim and motion data cannot be told apart by
+    how their velocities were computed. The base linear velocity and yaw rate are left
+    out, since the tracking rewards should decide how fast to move
     """
-    quat, next_quat = qpos[3:7], next_qpos[3:7]
-    w1, xyz1, w2, xyz2 = quat[0], quat[1:], next_quat[0], next_quat[1:]
-    # Relative rotation (conj(quat) * next_quat), for the body-frame angular velocity
-    rel_w = w1 * w2 + jnp.dot(xyz1, xyz2)
-    rel_xyz = w1 * xyz2 - w2 * xyz1 - jnp.cross(xyz1, xyz2)
-    ang_vel = 2.0 * jnp.where(rel_w < 0.0, -1.0, 1.0) * rel_xyz / dt  # small angle
-    joint_vel = (next_qpos[7:] - qpos[7:]) / dt
-    return jnp.concatenate(
-        [projected_gravity(next_quat), ang_vel, next_qpos[7:], joint_vel]
-    )
+    return jnp.concatenate([next_pose, (next_pose - pose) / dt])
 
 
 def projected_gravity(quat: jax.Array) -> jax.Array:
