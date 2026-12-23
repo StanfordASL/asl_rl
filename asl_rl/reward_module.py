@@ -29,7 +29,7 @@ class RewardModule:
         # Returns the new state, the reward to add for each transition, of shape
         # (num_steps, num_envs), and metrics to log. Called once per iteration, before
         # the PPO update, on each device's share of the envs (with a different key).
-        # The new state must be the same on all devices: use collectives over DEVICE_AXIS
+        # The new state must match across devices: use collectives over DEVICE_AXIS
         raise NotImplementedError
 
     # Optional methods

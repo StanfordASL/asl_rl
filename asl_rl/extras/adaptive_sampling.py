@@ -27,7 +27,7 @@ class AdaptiveSampler:
     """vmap axis to pool failure counts, typically asl_rl.ENV_AXIS. None: keep per-env stats"""
 
     def init(self) -> jax.Array:
-        """Zero failure statistics: sampling starts uniform."""
+        """Zero failure statistics: sampling starts uniform"""
         return jnp.zeros(self.num_bins)
 
     def frame_bin(self, frame: jax.Array) -> jax.Array:

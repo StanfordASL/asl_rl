@@ -65,59 +65,6 @@ class AMPConfig:
         return asdict(self)
 
 
-@dataclass(frozen=True)
-class AMP(RewardModule):
-    """Adversarial motion prior: pass this to the runner as its reward_module"""
-
-    cfg: AMPConfig
-    """Style reward and discriminator training parameters"""
-    discriminator: nn.Module
-    """Network mapping AMP observations to a score, of shape (..., 1)"""
-    demos: jax.Array
-    """AMP observations of the motion data, of shape (num_transitions, amp_obs_dim)"""
-    observation_fn: Callable[[Observation, Observation], jax.Array]
-    """Maps one env's (obs, next_obs) to its AMP observation, with the same features as
-    the demos. Usually from the critic obs, which has no noise"""
-
-    def init(self, key: jax.Array, obs_template: Observation) -> "AMPState":
-        self._check_shapes(obs_template)
-        return AMPState.create(self, key)
-
-    def update(
-        self, state: "AMPState", rollout: Transition, key: jax.Array
-    ) -> tuple["AMPState", jax.Array, dict[str, jax.Array]]:
-        # Note: next_obs is pre-reset, so these never span two episodes
-        amp_obs = jax.vmap(jax.vmap(self.observation_fn))(rollout.obs, rollout.next_obs)
-        style_rewards = style_reward(state, amp_obs)
-        new_state, metrics = update_discriminator(state, amp_obs, key, self.cfg)
-        metrics["amp/style_reward"] = jnp.mean(style_rewards)
-        return new_state, self.cfg.reward_scale * style_rewards, metrics
-
-    def to_checkpoint(self, state: "AMPState") -> dict[str, Any]:
-        # The replay buffer is large, and refills quickly after a resume
-        state = state._replace(demos=None, replay=None)
-        return {"cfg": self.cfg.to_dict(), "state": super().to_checkpoint(state)}
-
-    def from_checkpoint(self, state: "AMPState", saved: dict[str, Any]) -> "AMPState":
-        restored = super().from_checkpoint(
-            state._replace(demos=None, replay=None), saved["state"]
-        )
-        return restored._replace(demos=state.demos, replay=state.replay)
-
-    def _check_shapes(self, obs_template: Observation) -> None:
-        amp_obs = jax.eval_shape(self.observation_fn, obs_template, obs_template)
-        if self.demos.ndim != 2 or amp_obs.shape != self.demos.shape[1:]:
-            raise ValueError(
-                f"The AMP observations have shape {amp_obs.shape}, but the demos have "
-                f"shape {self.demos.shape} (expected (num_transitions, dim))"
-            )
-        key = jax.random.PRNGKey(0)
-        score = jax.eval_shape(
-            lambda x: self.discriminator.init_with_output(key, x)[0], self.demos[0]
-        )
-        assert score.shape == (1,)
-
-
 class ReplayBuffer(NamedTuple):
     """Circular buffer of past policy AMP observations (not saved in checkpoints)"""
 
@@ -133,7 +80,7 @@ class AMPState(NamedTuple):
     replay: ReplayBuffer
 
     @classmethod
-    def create(cls, amp: AMP, key: jax.Array) -> "AMPState":
+    def create(cls, amp: "AMP", key: jax.Array) -> "AMPState":
         demos = jnp.asarray(amp.demos, jnp.float32)
         train_state = TrainState.create(
             apply_fn=amp.discriminator.apply,
@@ -154,6 +101,46 @@ class AMPState(NamedTuple):
         return cls(
             train_state=train_state, normalizer=normalizer, demos=demos, replay=replay
         )
+
+
+@dataclass(frozen=True)
+class AMP(RewardModule):
+    """Adversarial motion prior: pass this to the runner as its reward_module"""
+
+    cfg: AMPConfig
+    """Style reward and discriminator training parameters"""
+    discriminator: nn.Module
+    """Network mapping AMP observations to a score, of shape (..., 1)"""
+    demos: jax.Array
+    """AMP observations of the motion data, of shape (num_transitions, amp_obs_dim)"""
+    observation_fn: Callable[[Observation, Observation], jax.Array]
+    """Maps one env's (obs, next_obs) to its AMP observation, with the same features as
+    the demos. Usually from the critic obs, which has no noise"""
+
+    def init(self, key: jax.Array, obs_template: Observation) -> AMPState:
+        _check_amp_shapes(self, obs_template)
+        return AMPState.create(self, key)
+
+    def update(
+        self, state: AMPState, rollout: Transition, key: jax.Array
+    ) -> tuple[AMPState, jax.Array, dict[str, jax.Array]]:
+        # Note: next_obs is pre-reset, so these never span two episodes
+        amp_obs = jax.vmap(jax.vmap(self.observation_fn))(rollout.obs, rollout.next_obs)
+        style_rewards = style_reward(state, amp_obs)
+        new_state, metrics = update_discriminator(state, amp_obs, key, self.cfg)
+        metrics["amp/style_reward"] = jnp.mean(style_rewards)
+        return new_state, self.cfg.reward_scale * style_rewards, metrics
+
+    def to_checkpoint(self, state: AMPState) -> dict[str, Any]:
+        # The replay buffer is large, and refills quickly after a resume
+        state = state._replace(demos=None, replay=None)
+        return {"cfg": self.cfg.to_dict(), "state": super().to_checkpoint(state)}
+
+    def from_checkpoint(self, state: AMPState, saved: dict[str, Any]) -> AMPState:
+        restored = super().from_checkpoint(
+            state._replace(demos=None, replay=None), saved["state"]
+        )
+        return restored._replace(demos=state.demos, replay=state.replay)
 
 
 def style_reward(amp_state: AMPState, amp_obs: jax.Array) -> jax.Array:
@@ -265,6 +252,20 @@ def update_discriminator(
 
 
 # Helpers #
+
+
+def _check_amp_shapes(amp: AMP, obs: Observation) -> None:
+    amp_obs = jax.eval_shape(amp.observation_fn, obs, obs)
+    if amp.demos.ndim != 2 or amp_obs.shape != amp.demos.shape[1:]:
+        raise ValueError(
+            f"The AMP observations have shape {amp_obs.shape}, but the demos have "
+            f"shape {amp.demos.shape} (expected (num_transitions, dim))"
+        )
+    key = jax.random.PRNGKey(0)
+    score = jax.eval_shape(
+        lambda x: amp.discriminator.init_with_output(key, x)[0], amp.demos[0]
+    )
+    assert score.shape == (1,)
 
 
 def _insert(replay: ReplayBuffer, new: jax.Array) -> ReplayBuffer:
