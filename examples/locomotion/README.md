@@ -37,7 +37,7 @@ Half of the episodes start from a random demo frame, so that the policy also vis
 
 The first thing to tune is `reward_scale` in `AMPConfig`. With too little style reward, the policy trades style away once it tracks the commands, and `amp/style_reward` (from 0 to 1, logged separately from the task returns) climbs early and then slides toward 0. With the style weighted as much as the task rewards, it stays around 0.35-0.4.
 
-To use AMP in your own env, write a function that maps `(obs, next_obs)` to the discriminator's features, and pass an `AMP` (config, discriminator, demos, and this function) to the `OnPolicyRunner` as its `reward_module`. The demos are an array of the same features, with one row per transition.
+To use AMP in your own env, write a function that maps `(obs, next_obs)` to the discriminator's features, and pass an `AMP` from `asl_rl.extras.amp` (config, discriminator, demos, and this function) to the `OnPolicyRunner` as its `reward_module`. The demos are an array of the same features, with one row per transition.
 
 ## Playback
 

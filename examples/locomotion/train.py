@@ -5,7 +5,8 @@ from demos import WALKING_CLIPS, bones_clips, load_demos, load_motions
 from env import AMPLocomotionConfig, LocomotionConfig, LocomotionEnv, load_model
 from terrain import Terrain
 
-from asl_rl import AMP, MLP, AMPConfig, OnPolicyRunner, PPOConfig
+from asl_rl import MLP, OnPolicyRunner, PPOConfig
+from asl_rl.extras.amp import AMP, AMPConfig
 from asl_rl.wandb_utils import Logger
 
 
