@@ -15,6 +15,7 @@ from mujoco import mjx
 from terrain import Terrain
 
 from asl_rl import Environment, Observation
+from asl_rl.extras.math_utils import quat_mul
 
 
 @dataclass(frozen=True)
@@ -670,20 +671,6 @@ def reference_states(motions: list[np.ndarray], dt: float) -> ReferenceStates:
             )
         )
     return jax.tree.map(lambda *x: jnp.asarray(np.concatenate(x), jnp.float32), *states)
-
-
-def quat_mul(a: jax.Array, b: jax.Array) -> jax.Array:
-    """Hamilton product of (w, x, y, z) quaternions"""
-    aw, ax, ay, az = a
-    bw, bx, by, bz = b
-    return jnp.array(
-        [
-            aw * bw - ax * bx - ay * by - az * bz,
-            aw * bx + ax * bw + ay * bz - az * by,
-            aw * by - ax * bz + ay * bw + az * bx,
-            aw * bz + ax * by - ay * bx + az * bw,
-        ]
-    )
 
 
 def projected_gravity(quat: jax.Array) -> jax.Array:

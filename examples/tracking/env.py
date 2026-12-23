@@ -8,16 +8,16 @@ from dataclasses import dataclass
 import g1_constants as g1
 import jax
 import jax.numpy as jnp
-import math_utils as mu
 import mujoco
 import numpy as np
-from adaptive_sampling import AdaptiveSampler
 from domain_randomization import DomainRandomizer, DRParams
 from flax import struct
 from motion import Motion
 from mujoco import mjx
 
 from asl_rl import ENV_AXIS, Environment, Observation
+from asl_rl.extras import math_utils as mu
+from asl_rl.extras.adaptive_sampling import AdaptiveSampler
 
 
 @dataclass(frozen=True)
