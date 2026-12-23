@@ -12,7 +12,6 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from typing import Any, NamedTuple
 
-import flax
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
@@ -32,32 +31,20 @@ class AMPConfig:
     """Weight on the style reward (which is in [0, 1] per step) when added to the task reward"""
     learning_rate: float = 1e-4
     """Discriminator learning rate"""
-    num_updates: int = 8
+    num_updates: int = 2
     """Discriminator gradient steps per iteration"""
     batch_size: int = 4096
     """Policy transitions (and also demo transitions) per gradient step, across all devices"""
     grad_penalty_coef: float = 10.0
     """Penalty on the squared norm of the discriminator's input gradient, at the demos"""
-    logit_reg_coef: float = 0.05
-    """Penalty on the squared output layer weights, so that scores don't saturate"""
-    weight_decay: float = 1e-4
-    """Penalty on all squared discriminator weights (kernels)"""
     max_grad_norm: float = 1.0
     """Max L2 norm of the discriminator's gradient update"""
-    replay_size: int = 1_000_000
-    """Past policy transitions kept for training the discriminator, so that it doesn't
-    overfit to the current policy. Half of each policy batch comes from here"""
-    replay_insert_size: int = 8192
-    """Policy transitions added to the replay buffer per iteration, across all devices"""
 
     def __post_init__(self):
         assert self.reward_scale >= 0.0
         assert self.num_updates >= 1
         assert self.batch_size >= 1
         assert self.grad_penalty_coef >= 0.0
-        assert self.logit_reg_coef >= 0.0
-        assert self.weight_decay >= 0.0
-        assert 1 <= self.replay_insert_size <= self.replay_size
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -78,18 +65,9 @@ class AMP:
     """AMP observations of the motion data, of shape (num_transitions, amp_obs_dim)"""
 
 
-class ReplayBuffer(NamedTuple):
-    """Circular buffer of past policy AMP observations (not saved in checkpoints)"""
-
-    data: jax.Array  # (replay_size, amp_obs_dim)
-    index: jax.Array  # where the next insertion starts
-    count: jax.Array  # number of valid entries
-
-
 class AMPState(NamedTuple):
     train_state: TrainState
     normalizer: Normalizer  # fixed, from the statistics of the demos
-    replay: ReplayBuffer
 
     @classmethod
     def create(cls, amp: AMP, key: jax.Array) -> "AMPState":
@@ -105,12 +83,7 @@ class AMPState(NamedTuple):
         normalizer = Normalizer.create(demos[0]).replace(
             mean=jnp.mean(demos, axis=0), var=jnp.var(demos, axis=0)
         )
-        replay = ReplayBuffer(
-            data=jnp.zeros((amp.cfg.replay_size, demos.shape[-1])),
-            index=jnp.zeros((), jnp.int32),
-            count=jnp.zeros((), jnp.int32),
-        )
-        return cls(train_state=train_state, normalizer=normalizer, replay=replay)
+        return cls(train_state=train_state, normalizer=normalizer)
 
 
 def style_reward(amp_state: AMPState, amp_obs: jax.Array) -> jax.Array:
@@ -140,25 +113,11 @@ def discriminator_loss_fn(
     # Keep the discriminator smooth around the demos, for a useful reward signal
     grad_penalty = jnp.sum(jnp.square(demo_grad), axis=-1).mean()
 
-    # Keep the weights small, so that scores stay graded rather than saturating
-    # at +-1, where the style reward has no gradient
-    kernels = [x for path, x in _flatten(params) if path[-1] == "kernel"]
-    output_kernel = kernels[-1]
-    logit_reg = jnp.sum(jnp.square(output_kernel))
-    weight_reg = sum(jnp.sum(jnp.square(k)) for k in kernels)
-
     # Total discriminator loss
-    total_loss = (
-        demo_loss
-        + policy_loss
-        + 0.5 * cfg.grad_penalty_coef * grad_penalty
-        + cfg.logit_reg_coef * logit_reg
-        + cfg.weight_decay * weight_reg
-    )
+    total_loss = demo_loss + policy_loss + 0.5 * cfg.grad_penalty_coef * grad_penalty
     metrics = {
         "amp/loss": total_loss,
         "amp/grad_penalty": grad_penalty,
-        "amp/logit_reg": logit_reg,
         "amp/demo_score": demo_score.mean(),
         "amp/policy_score": policy_score.mean(),
     }
@@ -173,40 +132,24 @@ def update_discriminator(
     cfg: AMPConfig,
 ) -> tuple[AMPState, dict[str, jax.Array]]:
     num_devices = jax.lax.axis_size(DEVICE_AXIS)
-    assert cfg.batch_size % (2 * num_devices) == 0
-    assert cfg.replay_insert_size % num_devices == 0
+    assert cfg.batch_size % num_devices == 0
     batch_size = cfg.batch_size // num_devices
 
     # Flatten (num_steps, num_envs, *) into a single batch axis
     policy_obs = policy_obs.reshape(-1, policy_obs.shape[-1])
 
-    # Add some of this rollout to the replay buffer, the same ones on every device
-    key, insert_key = jax.random.split(key)
-    num_insert = cfg.replay_insert_size // num_devices
-    idx = jax.random.randint(insert_key, (num_insert,), 0, policy_obs.shape[0])
-    new = jax.lax.all_gather(policy_obs[idx], DEVICE_AXIS, tiled=True)
-    replay = _insert(amp_state.replay, new)
-
-    def _sample(key, amp_obs, n, count):
-        return amp_obs[jax.random.randint(key, (n,), 0, count)]
+    def _sample_minibatch(key, amp_obs):
+        idx = jax.random.randint(key, (batch_size,), 0, amp_obs.shape[0])
+        return _normalize(amp_state.normalizer, amp_obs[idx])
 
     def _update_minibatch(train_state, key):
-        current_key, replay_key, demo_key = jax.random.split(key, 3)
-        # Half from the current rollout, half from past ones
-        n = batch_size // 2
-        policy_batch = jnp.concatenate(
-            [
-                _sample(current_key, policy_obs, n, policy_obs.shape[0]),
-                _sample(replay_key, replay.data, batch_size - n, replay.count),
-            ]
-        )
-        demo_batch = _sample(demo_key, demos, batch_size, demos.shape[0])
+        policy_key, demo_key = jax.random.split(key)
         grad_fn = jax.value_and_grad(discriminator_loss_fn, has_aux=True)
         (_, metrics), grads = grad_fn(
             train_state.params,
             train_state.apply_fn,
-            _normalize(amp_state.normalizer, policy_batch),
-            _normalize(amp_state.normalizer, demo_batch),
+            _sample_minibatch(policy_key, policy_obs),
+            _sample_minibatch(demo_key, demos),
             cfg,
         )
 
@@ -218,35 +161,16 @@ def update_discriminator(
         _update_minibatch, amp_state.train_state, jax.random.split(key, cfg.num_updates)
     )
     metrics = {k: jnp.mean(v) for k, v in minibatch_metrics.items()}
-    return amp_state._replace(train_state=new_train_state, replay=replay), metrics
+    return amp_state._replace(train_state=new_train_state), metrics
 
 
 # Helpers #
-
-
-def _insert(replay: ReplayBuffer, new: jax.Array) -> ReplayBuffer:
-    size, n = replay.data.shape[0], new.shape[0]
-    positions = (replay.index + jnp.arange(n)) % size
-    return ReplayBuffer(
-        data=replay.data.at[positions].set(new),
-        index=(replay.index + n) % size,
-        count=jnp.minimum(replay.count + n, size),
-    )
 
 
 def _normalize(normalizer: Normalizer, amp_obs: jax.Array) -> jax.Array:
     # Guard against NaNs too: a single one would permanently break the discriminator
     norm_amp_obs = jnp.nan_to_num(normalizer.normalize(amp_obs))
     return jnp.clip(norm_amp_obs, -INPUT_CLIP, INPUT_CLIP)
-
-
-def _flatten(params: Any) -> list[tuple[tuple[str, ...], jax.Array]]:
-    """(path, leaf) pairs in layer order (Dense_0, Dense_1, ...)"""
-    flat = flax.traverse_util.flatten_dict(flax.core.unfreeze(params))
-    layer_index = lambda path: (
-        int(path[0].split("_")[-1]) if path[0][-1].isdigit() else 0
-    )
-    return sorted(flat.items(), key=lambda item: (layer_index(item[0]), item[0]))
 
 
 def _score(params: Any, apply_fn: Callable, norm_amp_obs: jax.Array) -> jax.Array:

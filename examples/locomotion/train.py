@@ -1,8 +1,8 @@
 import argparse
 from pathlib import Path
 
-from demos import WALKING_CLIPS, bones_clips, load_demos, load_motions
-from env import AMPLocomotionConfig, LocomotionConfig, LocomotionEnv, load_model
+from demos import load_demos
+from env import AMPLocomotionConfig, LocomotionConfig, LocomotionEnv
 from terrain import Terrain
 
 from asl_rl import AMP, MLP, AMPConfig, OnPolicyRunner, PPOConfig
@@ -20,18 +20,14 @@ def main():
     parser.add_argument("--terrain", action="store_true", help="Train on rough terrain")
     parser.add_argument("--amp", action="store_true", help="Train with a motion prior")
     parser.add_argument(
-        "--motion-dir",
-        type=str,
-        help="Retargeted LAFAN1 or BONES-SEED motions, for --amp",
+        "--motion-dir", type=str, help="Retargeted BONES-SEED, for --amp"
     )
     parser.add_argument(
-        "--bones-metadata",
-        type=str,
-        help="BONES-SEED metadata CSV, if --motion-dir is retargeted BONES-SEED",
+        "--metadata", type=str, help="BONES-SEED metadata CSV, for --amp"
     )
     args = parser.parse_args()
-    if args.amp and args.motion_dir is None:
-        parser.error("--amp requires --motion-dir")
+    if args.amp and (args.motion_dir is None or args.metadata is None):
+        parser.error("--amp requires --motion-dir and --metadata")
 
     ppo_cfg = PPOConfig(
         num_envs=args.num_envs,
@@ -57,16 +53,7 @@ def main():
 
     config_cls = AMPLocomotionConfig if args.amp else LocomotionConfig
     env_cfg = config_cls(terrain=Terrain() if args.terrain else None)
-    motions = None
-    if args.amp:
-        clips = (
-            bones_clips(args.bones_metadata) if args.bones_metadata else WALKING_CLIPS
-        )
-        model = load_model(env_cfg.sim_dt)
-        motions = load_motions(args.motion_dir, clips, model, env_cfg.ctrl_dt)
-    env = LocomotionEnv(
-        env_cfg, num_envs_per_device=ppo_cfg.num_envs_per_device, motions=motions
-    )
+    env = LocomotionEnv(env_cfg, num_envs_per_device=ppo_cfg.num_envs_per_device)
 
     actor = MLP(
         env.action_dim,
@@ -84,20 +71,18 @@ def main():
     amp = None
     if args.amp:
         amp = AMP(
-            cfg=AMPConfig(
-                # Weighted like the env's rewards (scaled by the timestep), and as
-                # much as the task rewards, which sum to at most 6 per step. With
-                # less, the policy trades style away once it tracks the commands
-                reward_scale=6.0 * env_cfg.ctrl_dt,
-                num_updates=2,
-            ),
+            # Weighted like the env's rewards (scaled by the timestep), and as much
+            # as the task rewards, which sum to at most 6 per step. With less, the
+            # policy trades style away once it tracks the commands, and with more,
+            # it stands still for commands the demos rarely cover
+            cfg=AMPConfig(reward_scale=6.0 * env_cfg.ctrl_dt),
             discriminator=MLP(
                 1,
                 hidden_dims=(512, 256),
                 activation="elu",
                 output_init_scale=1.0,
             ),
-            demos=load_demos(motions, env),
+            demos=load_demos(args.motion_dir, args.metadata, env),
         )
 
     # We'll use wandb for this example, as training takes a while

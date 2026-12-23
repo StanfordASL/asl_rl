@@ -81,9 +81,6 @@ class LocomotionConfig:
     # are spread uniformly over it instead of the xy range
     reset_xy_range: tuple[float, float] = (-0.5, 0.5)
     reset_z_range: tuple[float, float] = (0.01, 0.05)
-    # Share of episodes that start from a random motion frame instead (reference
-    # state initialization), if the env has motions
-    rsi_fraction: float = 0.0
 
     # Pushes and domain randomization
     push_interval_range: tuple[float, float] = (1.0, 3.0)
@@ -109,10 +106,6 @@ class AMPLocomotionConfig(LocomotionConfig):
     w_foot_clearance: float = 0.0
     w_air_time: float = 0.0
 
-    # Start half of the episodes from demo frames, so that the policy also visits
-    # the states that the discriminator compares it against
-    rsi_fraction: float = 0.5
-
 
 @struct.dataclass
 class LocomotionState:
@@ -130,18 +123,6 @@ class LocomotionState:
     air_time: jax.Array
 
 
-@struct.dataclass
-class ReferenceStates:
-    """Motion frames to start episodes from, without their position or heading"""
-
-    height: jax.Array  # (N,) base height
-    tilt: jax.Array  # (N, 4) base orientation, with zero yaw
-    lin_vel: jax.Array  # (N, 3) base linear velocity, in the heading frame
-    ang_vel: jax.Array  # (N, 3) base angular velocity, in the base frame
-    joint_pos: jax.Array  # (N, nu)
-    joint_vel: jax.Array  # (N, nu)
-
-
 class LocomotionEnv(Environment):
     """Velocity-tracking locomotion for the Unitree G1, on flat or rough ground"""
 
@@ -152,9 +133,6 @@ class LocomotionEnv(Environment):
         num_envs_per_device: int,
         nconmax: int = 64,
         njmax: int = 300,
-        # qpos trajectories at the control rate (see demos.load_motions), to start
-        # episodes from. None: always start from the home pose
-        motions: list[np.ndarray] | None = None,
     ):
         self.cfg = cfg
         model = load_model(cfg.sim_dt, cfg.terrain)
@@ -202,12 +180,6 @@ class LocomotionEnv(Environment):
         self.mirror_sign = np.array(
             [-1.0 if "roll" in j or "yaw" in j else 1.0 for j in joints]
         )
-        self.reference = None
-        if motions is not None:
-            mirrored = [
-                mirror_qpos(q, self.mirror_perm, self.mirror_sign) for q in motions
-            ]
-            self.reference = reference_states(motions + mirrored, cfg.ctrl_dt)
 
     @property
     def action_dim(self) -> int:
@@ -278,7 +250,7 @@ class LocomotionEnv(Environment):
 
     def _reset(self, key: jax.Array, step: jax.Array):
         cfg = self.cfg
-        keys = jax.random.split(key, 12)
+        keys = jax.random.split(key, 10)
 
         # Home pose, at a random xy offset, height offset, and yaw
         low_xyz = jnp.array([cfg.reset_xy_range[0]] * 2 + [cfg.reset_z_range[0]])
@@ -290,33 +262,12 @@ class LocomotionEnv(Environment):
         yaw = jax.random.uniform(keys[1], minval=-jnp.pi, maxval=jnp.pi)
         quat = jnp.array([jnp.cos(yaw / 2), 0.0, 0.0, jnp.sin(yaw / 2)])
         qpos = self.home_qpos.at[:3].add(xyz).at[3:7].set(quat)
-        qvel = jnp.zeros_like(self.data_template.qvel)
-        if self.reference is not None:
-            # Or a random motion frame, at the same xy and heading
-            ref = jax.tree.map(
-                lambda x: x[jax.random.randint(keys[10], (), 0, x.shape[0])],
-                self.reference,
-            )
-            ref_qpos = jnp.concatenate(
-                [
-                    qpos[:2],
-                    (ref.height + xyz[2])[None],
-                    quat_mul(quat, ref.tilt),
-                    jnp.clip(ref.joint_pos, self.soft_lowers, self.soft_uppers),
-                ]
-            )
-            c, s = jnp.cos(yaw), jnp.sin(yaw)
-            ref_lin_vel = (
-                jnp.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]) @ ref.lin_vel
-            )
-            ref_qvel = jnp.concatenate([ref_lin_vel, ref.ang_vel, ref.joint_vel])
-            use_ref = jax.random.uniform(keys[11]) < cfg.rsi_fraction
-            qpos = jnp.where(use_ref, ref_qpos, qpos)
-            qvel = jnp.where(use_ref, ref_qvel, qvel)
 
         com_half = jnp.array(cfg.dr_com_offset_half)
         state = LocomotionState(
-            data=self.data_template.replace(qpos=qpos, qvel=qvel, ctrl=qpos[7:]),
+            data=self.data_template.replace(
+                qpos=qpos, qvel=jnp.zeros_like(self.data_template.qvel), ctrl=qpos[7:]
+            ),
             step=step,
             last_act=jnp.zeros(self.nu),
             air_time=jnp.zeros(2),
@@ -632,57 +583,6 @@ def amp_features(amp_pose: jax.Array, next_amp_pose: jax.Array, dt: float) -> ja
     out, since the tracking rewards should decide how fast to move
     """
     return jnp.concatenate([next_amp_pose, (next_amp_pose - amp_pose) / dt])
-
-
-def mirror_qpos(q: np.ndarray, perm: np.ndarray, sign: np.ndarray) -> np.ndarray:
-    """qpos trajectory reflected across the world xz plane (left-right swapped)"""
-    q = q.copy()
-    q[:, 1] *= -1.0  # y
-    q[:, [4, 6]] *= -1.0  # quaternion x and z
-    q[:, 7:] = q[:, 7:][:, perm] * sign
-    return q
-
-
-def reference_states(motions: list[np.ndarray], dt: float) -> ReferenceStates:
-    """Every frame of these qpos trajectories, sampled every dt"""
-    states = []
-    for q in motions:
-        quat = q[:, 3:7]
-        w, x, y, z = quat.T
-        yaw = np.arctan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
-        unyaw = np.stack([np.cos(yaw / 2), 0 * yaw, 0 * yaw, -np.sin(yaw / 2)], 1)
-        v = np.gradient(q[:, :3], dt, axis=0)
-        c, s = np.cos(yaw), np.sin(yaw)
-        # Base-frame angular velocity, from consecutive orientations
-        dq = np.asarray(jax.vmap(quat_mul)(quat[:-1] * [1, -1, -1, -1], quat[1:]))
-        ang_vel = 2.0 * dq[:, 1:] * np.sign(dq[:, :1]) / dt
-        states.append(
-            ReferenceStates(
-                height=q[:, 2],
-                tilt=np.asarray(jax.vmap(quat_mul)(unyaw, quat)),
-                lin_vel=np.stack(
-                    [c * v[:, 0] + s * v[:, 1], c * v[:, 1] - s * v[:, 0], v[:, 2]], 1
-                ),
-                ang_vel=np.concatenate([ang_vel, ang_vel[-1:]]),
-                joint_pos=q[:, 7:],
-                joint_vel=np.gradient(q[:, 7:], dt, axis=0),
-            )
-        )
-    return jax.tree.map(lambda *x: jnp.asarray(np.concatenate(x), jnp.float32), *states)
-
-
-def quat_mul(a: jax.Array, b: jax.Array) -> jax.Array:
-    """Hamilton product of (w, x, y, z) quaternions"""
-    aw, ax, ay, az = a
-    bw, bx, by, bz = b
-    return jnp.array(
-        [
-            aw * bw - ax * bx - ay * by - az * bz,
-            aw * bx + ax * bw + ay * bz - az * by,
-            aw * by - ax * bz + ay * bw + az * bx,
-            aw * bz + ax * by - ay * bx + az * bw,
-        ]
-    )
 
 
 def projected_gravity(quat: jax.Array) -> jax.Array:

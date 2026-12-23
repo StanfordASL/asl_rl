@@ -384,10 +384,8 @@ class OnPolicyRunner:
             "iter": iteration,
         } | self.checkpoint_metadata
         if self.amp is not None:
-            # The replay buffer is large, and refills quickly after a resume
-            amp_state = runner_state.amp_state._replace(replay=None)
             save_dict["amp_state"] = serialization.to_state_dict(
-                jax.tree.map(np.asarray, amp_state)
+                jax.tree.map(np.asarray, runner_state.amp_state)
             )
         os.makedirs(self.log_dir, exist_ok=True)
         with open(path, "wb") as f:
@@ -414,9 +412,8 @@ class OnPolicyRunner:
         if self.amp is not None:
             if "amp_state" in save_dict:
                 amp_state = serialization.from_state_dict(
-                    self.amp_state._replace(replay=None), save_dict["amp_state"]
+                    self.amp_state, save_dict["amp_state"]
                 )
-                amp_state = amp_state._replace(replay=self.amp_state.replay)
                 self.amp_state = jax.tree.map(jnp.asarray, amp_state)
             else:  # e.g. fine-tuning a policy that was trained without AMP
                 print("Checkpoint has no AMP state: using a new discriminator")
