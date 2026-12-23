@@ -33,7 +33,9 @@ This adds an [adversarial motion prior](https://arxiv.org/abs/2104.02180): a dis
 
 The demos are walking clips from LAFAN1 (CC BY-NC-ND 4.0), retargeted to the G1 with [frax](https://github.com/StanfordASL/frax) (see the [tracking example](../tracking/README.md) for how to get these). The clips and time ranges are listed in [demos.py](demos.py), and mirrored copies are added to match the symmetry loss.
 
-The first thing to tune is `reward_scale` in `AMPConfig`. The logged returns only include the task rewards, and `amp/style_reward` (from 0 to 1) is logged separately.
+Half of the episodes start from a random demo frame, so that the policy also visits the states that the discriminator compares it against.
+
+The first thing to tune is `reward_scale` in `AMPConfig`. With too little style reward, the policy trades style away once it tracks the commands, and `amp/style_reward` (from 0 to 1, logged separately from the task returns) climbs early and then slides toward 0. With the style weighted as much as the task rewards, it stays around 0.35-0.4.
 
 To use AMP in your own env, implement `amp_observation(obs, next_obs)`, and pass an `AMP` (config, discriminator, and demos) to the `OnPolicyRunner`. The demos are an array of the same features, with one row per transition.
 
