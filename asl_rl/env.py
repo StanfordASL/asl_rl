@@ -64,11 +64,6 @@ class Environment:
         # env's symmetry plane. See also: mirror_observation
         raise NotImplementedError
 
-    def amp_observation(self, obs: Observation, next_obs: Observation) -> jax.Array:
-        # (Optional, for AMP) Discriminator features for one transition, matching
-        # those of the demos. Usually from the critic obs, which has no noise
-        raise NotImplementedError
-
     @property
     def obs_normalization_mask(self) -> Observation | None:
         # (Optional) Which obs dims to normalize when obs normalization is enabled:

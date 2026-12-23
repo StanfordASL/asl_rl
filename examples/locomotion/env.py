@@ -256,6 +256,7 @@ class LocomotionEnv(Environment):
         return Observation(actor=mirror_actor(obs.actor), critic=critic)
 
     def amp_observation(self, obs: Observation, next_obs: Observation) -> jax.Array:
+        # What the AMP discriminator sees of a transition (see also: amp_features).
         # The projected gravity and joint positions are adjacent in the critic obs,
         # after the base linear and angular velocities
         amp_pose, next_amp_pose = (o.critic[6 : 9 + self.nu] for o in (obs, next_obs))

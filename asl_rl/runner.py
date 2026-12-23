@@ -1,7 +1,6 @@
 import os
 import pickle
 import time
-from collections.abc import Callable
 from typing import Any, NamedTuple
 
 import flax.linen as nn
@@ -14,7 +13,6 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
 from asl_rl import ppo
-from asl_rl.amp import AMP, AMPState, style_reward, update_discriminator
 from asl_rl.config import PPOConfig
 from asl_rl.env import (
     DEVICE_AXIS,
@@ -27,6 +25,7 @@ from asl_rl.env import (
 )
 from asl_rl.model import MLP, ActorCritic
 from asl_rl.normalizer import Normalizer
+from asl_rl.reward_module import RewardModule
 from asl_rl.utils import replicate_attrs, tree_to_float32
 
 
@@ -49,7 +48,7 @@ class RunnerState(NamedTuple):
     obs: Observation
     episode_stats: EpisodeStats
     key: jax.Array
-    amp_state: AMPState | None = None  # None if disabled
+    reward_state: Any = None  # of the reward module. None if disabled
 
 
 RUNNER_STATE_PARTITION_SPECS = RunnerState(
@@ -59,7 +58,7 @@ RUNNER_STATE_PARTITION_SPECS = RunnerState(
     obs=P(DEVICE_AXIS),
     episode_stats=P(DEVICE_AXIS),
     key=P(),
-    amp_state=P(),
+    reward_state=P(),
 )
 
 
@@ -72,13 +71,13 @@ class OnPolicyRunner:
         critic: nn.Module,
         log_dir: str | os.PathLike,
         logger: Any = None,  # anything with log(data, step) and save(path)
-        amp: AMP | None = None,  # motion prior. None if disabled
+        reward_module: RewardModule | None = None,  # learned reward, e.g. AMP
     ):
         self.cfg = cfg
         self.log_dir = str(log_dir)
         self.logger = logger
         self.env = env
-        self.amp = amp
+        self.reward_module = reward_module
 
         # Set up sharding (even applies for a single device)
         available_devices = jax.local_devices()
@@ -95,8 +94,6 @@ class OnPolicyRunner:
         # Handle replications
         replicate_attrs(env, self.replicated)
         self.env_ctx = jax.device_put(env.context(), self.replicated)
-        amp_demos = tree_to_float32(amp.demos) if amp is not None else None
-        self.amp_demos = jax.device_put(amp_demos, self.replicated)
 
         # Seed / keys
         self.key = jax.random.PRNGKey(self.cfg.seed)
@@ -115,7 +112,7 @@ class OnPolicyRunner:
             jax.shard_map(
                 self._update_step,
                 mesh=mesh,
-                in_specs=(RUNNER_STATE_PARTITION_SPECS, P(), P()),
+                in_specs=(RUNNER_STATE_PARTITION_SPECS, P()),
                 out_specs=(RUNNER_STATE_PARTITION_SPECS, P()),
                 check_vma=False,  # TODO: Check if needed (MJX-Warp)
             ),
@@ -159,11 +156,10 @@ class OnPolicyRunner:
             mask=env.obs_normalization_mask,
         )
 
-        self.amp_state = None
-        if amp is not None:
-            _check_amp_shapes(env, amp, obs_template)
-            self.key, amp_key = jax.random.split(self.key)
-            self.amp_state = AMPState.create(amp, amp_key)
+        self.reward_state = None
+        if reward_module is not None:
+            self.key, reward_key = jax.random.split(self.key)
+            self.reward_state = reward_module.init(reward_key, obs_template)
 
         self.current_learning_iteration = 0
 
@@ -172,7 +168,6 @@ class OnPolicyRunner:
             "cfg": self.cfg.to_dict(),
             "actor": actor.to_dict() if type(actor) is MLP else None,
             "critic": critic.to_dict() if type(critic) is MLP else None,
-            "amp_cfg": amp.cfg.to_dict() if amp is not None else None,
         }
 
     def _vectorized_reset(self, keys: jax.Array, ctx=None) -> tuple[Observation, State]:
@@ -195,7 +190,7 @@ class OnPolicyRunner:
         obs, reward, pre_reset_obs = tree_to_float32((obs, reward, pre_reset_obs))
         return obs, state, reward, terminated, truncated, info, pre_reset_obs
 
-    def _update_step(self, runner_state: RunnerState, ctx, amp_demos=None):
+    def _update_step(self, runner_state: RunnerState, ctx):
         next_key, local_key = jax.random.split(runner_state.key)
         # Maintain randomness across devices even though the key is replicated
         local_key = jax.random.fold_in(local_key, jax.lax.axis_index(DEVICE_AXIS))
@@ -214,30 +209,21 @@ class OnPolicyRunner:
                 num_steps=self.cfg.num_steps_per_env,
                 num_envs=self.cfg.num_envs_per_device,
                 ctx=ctx,
-                amp_observation_fn=(
-                    self.env.amp_observation if self.amp is not None else None
-                ),
             )
         )
 
-        # Style reward (for PPO only: logged returns are task-only) and AMP update
+        # Learned reward (for PPO only: logged returns are from the env's reward)
         ppo_rollout = rollout
-        new_amp_state = runner_state.amp_state
-        amp_metrics = {}
-        if self.amp is not None:
-            update_key, amp_key = jax.random.split(update_key)
-            style_rewards = style_reward(runner_state.amp_state, rollout.amp_obs)
-            ppo_rollout = rollout._replace(
-                reward=rollout.reward + self.amp.cfg.reward_scale * style_rewards
+        new_reward_state = runner_state.reward_state
+        reward_metrics = {}
+        if self.reward_module is not None:
+            update_key, reward_key = jax.random.split(update_key)
+            new_reward_state, learned_reward, reward_metrics = (
+                self.reward_module.update(
+                    runner_state.reward_state, rollout, reward_key
+                )
             )
-            new_amp_state, amp_metrics = update_discriminator(
-                runner_state.amp_state,
-                rollout.amp_obs,
-                amp_demos,
-                amp_key,
-                self.amp.cfg,
-            )
-            amp_metrics["amp/style_reward"] = jnp.mean(style_rewards)
+            ppo_rollout = rollout._replace(reward=rollout.reward + learned_reward)
 
         # PPO update (advantages, then minibatch SGD) and normalizer update
         new_train_state, new_normalizer, update_metrics = ppo.update(
@@ -250,7 +236,7 @@ class OnPolicyRunner:
             mirror_action_fn=self.env.mirror_action,
         )
         all_metrics = _compute_metrics(
-            rollout, cumulative_stats, update_metrics | amp_metrics
+            rollout, cumulative_stats, update_metrics | reward_metrics
         )
 
         next_runner_state = RunnerState(
@@ -260,7 +246,7 @@ class OnPolicyRunner:
             obs=next_obs,
             episode_stats=next_episode_stats,
             key=next_key,
-            amp_state=new_amp_state,
+            reward_state=new_reward_state,
         )
         return next_runner_state, all_metrics
 
@@ -280,9 +266,9 @@ class OnPolicyRunner:
         )
         self.key, training_key = jax.random.split(self.key)
 
-        # Replicate params / optimizer / normalizer / AMP state / key across the mesh.
-        train_state, normalizer, amp_state = jax.tree.map(
-            jnp.copy, (self.train_state, self.normalizer, self.amp_state)
+        # Replicate params / optimizer / normalizer / reward state / key across the mesh.
+        train_state, normalizer, reward_state = jax.tree.map(
+            jnp.copy, (self.train_state, self.normalizer, self.reward_state)
         )
         runner_state = RunnerState(
             train_state=jax.device_put(train_state, self.replicated),
@@ -291,13 +277,13 @@ class OnPolicyRunner:
             obs=obs,
             episode_stats=episode_stats,
             key=jax.device_put(training_key, self.replicated),
-            amp_state=jax.device_put(amp_state, self.replicated),
+            reward_state=jax.device_put(reward_state, self.replicated),
         )
 
         print("Compiling training loop...")
         start_compile = time.time()
         compiled_update = self._jit_update_step.lower(
-            runner_state, self.env_ctx, self.amp_demos
+            runner_state, self.env_ctx
         ).compile()
         compile_time = time.time() - start_compile
         print(f"Compilation finished in {compile_time:.2f} seconds.")
@@ -313,9 +299,7 @@ class OnPolicyRunner:
         interval_start = time.time()
         iters_since_log = 0
         for iteration in range(first_iteration, last_iteration + 1):
-            runner_state, metrics = compiled_update(
-                runner_state, self.env_ctx, self.amp_demos
-            )
+            runner_state, metrics = compiled_update(runner_state, self.env_ctx)
             iters_since_log += 1
 
             should_save = self._is_save_iteration(iteration)
@@ -345,7 +329,7 @@ class OnPolicyRunner:
         # Commit the training state so that later learn() calls resume from it
         self.train_state = runner_state.train_state
         self.normalizer = runner_state.normalizer
-        self.amp_state = runner_state.amp_state
+        self.reward_state = runner_state.reward_state
         self.current_learning_iteration = last_iteration
         self.key = runner_state.key
 
@@ -383,11 +367,9 @@ class OnPolicyRunner:
             ),
             "iter": iteration,
         } | self.checkpoint_metadata
-        if self.amp is not None:
-            # The replay buffer is large, and refills quickly after a resume
-            amp_state = runner_state.amp_state._replace(replay=None)
-            save_dict["amp_state"] = serialization.to_state_dict(
-                jax.tree.map(np.asarray, amp_state)
+        if self.reward_module is not None:
+            save_dict["reward_module"] = self.reward_module.to_checkpoint(
+                runner_state.reward_state
             )
         os.makedirs(self.log_dir, exist_ok=True)
         with open(path, "wb") as f:
@@ -411,15 +393,14 @@ class OnPolicyRunner:
             self.normalizer, save_dict["normalizer"]
         )
         self.normalizer = jax.tree.map(jnp.asarray, normalizer)
-        if self.amp is not None:
-            if "amp_state" in save_dict:
-                amp_state = serialization.from_state_dict(
-                    self.amp_state._replace(replay=None), save_dict["amp_state"]
+        if self.reward_module is not None:
+            if "reward_module" in save_dict:
+                reward_state = self.reward_module.from_checkpoint(
+                    self.reward_state, save_dict["reward_module"]
                 )
-                amp_state = amp_state._replace(replay=self.amp_state.replay)
-                self.amp_state = jax.tree.map(jnp.asarray, amp_state)
-            else:  # e.g. fine-tuning a policy that was trained without AMP
-                print("Checkpoint has no AMP state: using a new discriminator")
+                self.reward_state = jax.tree.map(jnp.asarray, reward_state)
+            else:  # e.g. fine-tuning a policy that was trained without one
+                print("Checkpoint has no reward module state: using a new one")
         self.current_learning_iteration = save_dict["iter"]
         # Fresh RNG stream per resume point
         self.key = jax.random.fold_in(self.key, self.current_learning_iteration)
@@ -439,7 +420,6 @@ def _collect_rollout(
     num_steps: int,
     num_envs: int,
     ctx: Any,
-    amp_observation_fn: Callable | None = None,
 ) -> tuple[tuple[Any, Observation, EpisodeStats], ppo.Transition, EpisodeStats]:
 
     def _env_step(carry, step_key):
@@ -461,11 +441,6 @@ def _collect_rollout(
             method="value",
         )
 
-        # AMP features, also from the pre-reset obs so they never span two episodes
-        amp_obs = None
-        if amp_observation_fn is not None:
-            amp_obs = jax.vmap(amp_observation_fn)(obs, pre_reset_obs)
-
         # Running stats for the episode, and zero out envs that reset
         stats = EpisodeStats(
             episode_return=episode_stats.episode_return + reward,
@@ -481,10 +456,10 @@ def _collect_rollout(
             reward=reward,
             terminated=terminated,
             truncated=truncated,
+            next_obs=pre_reset_obs,
             next_value=next_value,
             obs=obs,
             info=info,
-            amp_obs=amp_obs,
         )
         return (next_env_state, next_obs, next_episode_stats), (transition, stats)
 
@@ -535,17 +510,3 @@ def _check_actor_critic_shapes(
     value = jax.eval_shape(lambda o: critic.init_with_output(key, o)[0], obs.critic)
     assert mean.shape == (action_dim,)
     assert value.shape == (1,)
-
-
-def _check_amp_shapes(env: Environment, amp: AMP, obs: Observation) -> None:
-    amp_obs = jax.eval_shape(env.amp_observation, obs, obs)
-    if amp.demos.ndim != 2 or amp_obs.shape != amp.demos.shape[1:]:
-        raise ValueError(
-            f"The env's AMP observations have shape {amp_obs.shape}, "
-            f"but the demos have shape {amp.demos.shape} (expected (num_transitions, dim))"
-        )
-    key = jax.random.PRNGKey(0)
-    score = jax.eval_shape(
-        lambda x: amp.discriminator.init_with_output(key, x)[0], amp.demos[0]
-    )
-    assert score.shape == (1,)
