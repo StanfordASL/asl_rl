@@ -10,7 +10,6 @@ import jax
 import jax.numpy as jnp
 import mujoco
 import numpy as np
-from domain_randomization import DomainRandomizer, DRParams
 from flax import struct
 from motion import Motion
 from mujoco import mjx
@@ -18,6 +17,7 @@ from mujoco import mjx
 from asl_rl import ENV_AXIS, Environment, Observation
 from asl_rl.extras import math_utils as mu
 from asl_rl.extras.adaptive_sampling import AdaptiveSampler
+from asl_rl.extras.domain_randomization import DomainRandomizer, DRTerm
 
 
 @dataclass(frozen=True)
@@ -92,7 +92,7 @@ class TrackingState:
     last_act: jax.Array
     action_delay: jax.Array
     push_interval_steps: jax.Array
-    dr_params: DRParams
+    dr_params: dict[str, jax.Array]
     sampler_failure_ema: jax.Array
 
 
@@ -143,13 +143,26 @@ class TrackingEnv(Environment):
             ema_alpha=cfg.adaptive_ema_alpha,
             pool_axis=ENV_AXIS,
         )
+        foot_geom_ids = np.array([model.geom(n).id for n in g1.FOOT_GEOM_NAMES])
+        com_half = cfg.dr_com_offset_half
         self.randomizer = DomainRandomizer(
-            nu=self.nu,
-            torso_body_id=model.body(g1.COM_RANDOMIZATION_BODY).id,
-            foot_geom_ids=tuple(model.geom(n).id for n in g1.FOOT_GEOM_NAMES),
-            com_offset_half=cfg.dr_com_offset_half,
-            foot_friction_range=cfg.dr_foot_friction_range,
-            encoder_bias_range=cfg.dr_encoder_bias_range,
+            {
+                "com_offset": DRTerm(
+                    low=tuple(-x for x in com_half),
+                    high=com_half,
+                    shape=(3,),
+                    field="body_ipos",
+                    index=model.body(g1.COM_RANDOMIZATION_BODY).id,
+                ),
+                "foot_friction": DRTerm(
+                    *cfg.dr_foot_friction_range,
+                    field="geom_friction",
+                    index=(foot_geom_ids, 0),  # tangential friction
+                    operation="set",
+                ),
+                # Not part of the model: applied to the ctrl and the actor obs
+                "encoder_bias": DRTerm(*cfg.dr_encoder_bias_range, shape=(self.nu,)),
+            }
         )
 
     @property
@@ -270,7 +283,7 @@ class TrackingEnv(Environment):
             ctrl = (
                 self.default_pose
                 + delayed * self.action_scale
-                - state.dr_params.encoder_bias
+                - state.dr_params["encoder_bias"]
             )
             return mjx.step(model, d.replace(ctrl=ctrl)), None
 
@@ -305,7 +318,7 @@ class TrackingEnv(Environment):
             noisy(ang_vel, cfg.noise_base_ang_vel, keys[1]),
             # The actor reads biased encoders; the critic the true joint positions
             noisy(
-                joint_pos_rel + state.dr_params.encoder_bias,
+                joint_pos_rel + state.dr_params["encoder_bias"],
                 cfg.noise_joint_pos,
                 keys[2],
             ),

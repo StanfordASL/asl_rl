@@ -15,6 +15,7 @@ from mujoco import mjx
 from terrain import Terrain
 
 from asl_rl import Environment, Observation
+from asl_rl.extras.domain_randomization import DomainRandomizer, DRTerm
 from asl_rl.extras.math_utils import quat_mul
 
 
@@ -123,10 +124,7 @@ class LocomotionState:
     command: jax.Array
     cmd_resample_steps: jax.Array
     push_interval_steps: jax.Array
-    # Domain randomization
-    com_offset: jax.Array
-    foot_friction: jax.Array
-    encoder_bias: jax.Array
+    dr_params: dict[str, jax.Array]
     # Time since each foot left the ground (0 while in contact)
     air_time: jax.Array
 
@@ -193,7 +191,27 @@ class LocomotionEnv(Environment):
         self.foot_body_ids = np.array([model.body(n).id for n in g1.FOOT_BODY_NAMES])
         self.root_id = int(model.body_rootid[self.foot_body_ids[0]])
         self.foot_site_ids = np.array([model.site(n).id for n in g1.FOOT_SITE_NAMES])
-        self.foot_geom_ids = np.array([model.geom(n).id for n in g1.FOOT_GEOM_NAMES])
+        foot_geom_ids = np.array([model.geom(n).id for n in g1.FOOT_GEOM_NAMES])
+        com_half = cfg.dr_com_offset_half
+        self.randomizer = DomainRandomizer(
+            {
+                "com_offset": DRTerm(
+                    low=tuple(-x for x in com_half),
+                    high=com_half,
+                    shape=(3,),
+                    field="body_ipos",
+                    index=self.torso_id,
+                ),
+                "foot_friction": DRTerm(
+                    *cfg.dr_foot_friction_range,
+                    field="geom_friction",
+                    index=(foot_geom_ids, 0),  # tangential friction
+                    operation="set",
+                ),
+                # Not part of the model: applied to the ctrl and the actor obs
+                "encoder_bias": DRTerm(*cfg.dr_encoder_bias_range, shape=(self.nu,)),
+            }
+        )
 
         # Left-right mirroring: swap each joint with its counterpart, and flip
         # the sign of roll and yaw joints (pitch joints are unchanged)
@@ -280,14 +298,14 @@ class LocomotionEnv(Environment):
 
     def _reset(self, key: jax.Array, step: jax.Array):
         cfg = self.cfg
-        keys = jax.random.split(key, 12)
+        keys = jax.random.split(key, 10)
 
         # Home pose, at a random xy offset, height offset, and yaw
         low_xyz = jnp.array([cfg.reset_xy_range[0]] * 2 + [cfg.reset_z_range[0]])
         high_xyz = jnp.array([cfg.reset_xy_range[1]] * 2 + [cfg.reset_z_range[1]])
         xyz = jax.random.uniform(keys[0], (3,), minval=low_xyz, maxval=high_xyz)
         if cfg.terrain is not None:
-            xy = cfg.terrain.sample_xy(keys[9])
+            xy = cfg.terrain.sample_xy(keys[7])
             xyz = xyz.at[:2].set(xy).at[2].add(cfg.terrain.height_at(xy))
         yaw = jax.random.uniform(keys[1], minval=-jnp.pi, maxval=jnp.pi)
         quat = jnp.array([jnp.cos(yaw / 2), 0.0, 0.0, jnp.sin(yaw / 2)])
@@ -296,7 +314,7 @@ class LocomotionEnv(Environment):
         if self.reference is not None:
             # Or a random motion frame, at the same xy and heading
             ref = jax.tree.map(
-                lambda x: x[jax.random.randint(keys[10], (), 0, x.shape[0])],
+                lambda x: x[jax.random.randint(keys[8], (), 0, x.shape[0])],
                 self.reference,
             )
             ref_qpos = jnp.concatenate(
@@ -312,11 +330,10 @@ class LocomotionEnv(Environment):
                 jnp.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]]) @ ref.lin_vel
             )
             ref_qvel = jnp.concatenate([ref_lin_vel, ref.ang_vel, ref.joint_vel])
-            use_ref = jax.random.uniform(keys[11]) < cfg.rsi_fraction
+            use_ref = jax.random.uniform(keys[9]) < cfg.rsi_fraction
             qpos = jnp.where(use_ref, ref_qpos, qpos)
             qvel = jnp.where(use_ref, ref_qvel, qvel)
 
-        com_half = jnp.array(cfg.dr_com_offset_half)
         state = LocomotionState(
             data=self.data_template.replace(qpos=qpos, qvel=qvel, ctrl=qpos[7:]),
             step=step,
@@ -329,24 +346,12 @@ class LocomotionEnv(Environment):
             push_interval_steps=sample_steps(
                 keys[4], cfg.push_interval_range, cfg.ctrl_dt
             ),
-            com_offset=jax.random.uniform(
-                keys[5], (3,), minval=-com_half, maxval=com_half
-            ),
-            foot_friction=jax.random.uniform(
-                keys[6],
-                minval=cfg.dr_foot_friction_range[0],
-                maxval=cfg.dr_foot_friction_range[1],
-            ),
-            encoder_bias=jax.random.uniform(
-                keys[7],
-                (self.nu,),
-                minval=cfg.dr_encoder_bias_range[0],
-                maxval=cfg.dr_encoder_bias_range[1],
-            ),
+            dr_params=self.randomizer.sample(keys[5]),
         )
-        data = mjx.forward(self._randomized_model(state), state.data)
+        model = self.randomizer.randomize_model(self.mjx_model, state.dr_params)
+        data = mjx.forward(model, state.data)
         state = state.replace(data=data)
-        return self._get_obs(state, keys[8]), state
+        return self._get_obs(state, keys[6]), state
 
     def step(self, key: jax.Array, state: LocomotionState, action: jax.Array, ctx=None):
         cfg = self.cfg
@@ -393,20 +398,13 @@ class LocomotionEnv(Environment):
         obs = self._get_obs(next_state, obs_key)
         return obs, next_state, reward, terminated, truncated, info
 
-    def _randomized_model(self, state: LocomotionState) -> mjx.Model:
-        model = self.mjx_model
-        return model.tree_replace(
-            {
-                "body_ipos": model.body_ipos.at[self.torso_id].add(state.com_offset),
-                "geom_friction": model.geom_friction.at[self.foot_geom_ids, 0].set(
-                    state.foot_friction
-                ),
-            }
-        )
-
     def _sim_step(self, data: mjx.Data, state: LocomotionState, action) -> mjx.Data:
-        model = self._randomized_model(state)
-        ctrl = self.default_pose + action * self.action_scale - state.encoder_bias
+        model = self.randomizer.randomize_model(self.mjx_model, state.dr_params)
+        ctrl = (
+            self.default_pose
+            + action * self.action_scale
+            - state.dr_params["encoder_bias"]
+        )
 
         def substep(d, _):
             return mjx.step(model, d.replace(ctrl=ctrl)), None
@@ -451,7 +449,11 @@ class LocomotionEnv(Environment):
             noisy(ang_vel, cfg.noise_base_ang_vel, keys[0]),
             noisy(gravity, cfg.noise_projected_gravity, keys[1]),
             # The actor reads biased encoders; the critic the true joint positions
-            noisy(joint_pos_rel + state.encoder_bias, cfg.noise_joint_pos, keys[2]),
+            noisy(
+                joint_pos_rel + state.dr_params["encoder_bias"],
+                cfg.noise_joint_pos,
+                keys[2],
+            ),
             noisy(joint_vel, cfg.noise_joint_vel, keys[3]),
             state.last_act,
             state.command,
@@ -470,8 +472,8 @@ class LocomotionEnv(Environment):
                     state.last_act,
                     state.command,
                 ),
-                state.foot_friction[None],
-                state.encoder_bias,
+                state.dr_params["foot_friction"][None],
+                state.dr_params["encoder_bias"],
                 self._foot_contact(data),
                 state.air_time,
             ]
