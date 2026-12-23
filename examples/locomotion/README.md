@@ -26,16 +26,14 @@ This adds a 30 x 30 m heightfield of smoothed random bumps, generated in [terrai
 ### Motion prior (AMP)
 
 ```
-python examples/locomotion/train.py --amp --motion-dir <YOUR_FRAX_DIRECTORY>/data/lafan1_frax --log-dir logs/locomotion_amp
+python examples/locomotion/train.py --amp --motion-dir <RETARGETED_BONES_SEED_DIRECTORY> --metadata <BONES_SEED_DIRECTORY>/metadata/seed_metadata_v004.csv --log-dir logs/locomotion_amp
 ```
 
-This adds an [adversarial motion prior](https://arxiv.org/abs/2104.02180): a discriminator learns to tell the policy's transitions apart from human walking, and the policy gets a style reward for fooling it. The style reward replaces the hand-designed posture, air time, and foot clearance rewards, and sideways commands are narrowed to ±0.5 m/s, since the motions have little fast sideways walking (see `AMPLocomotionConfig` in [env.py](env.py)).
+This adds an [adversarial motion prior](https://arxiv.org/abs/2104.02180): a discriminator learns to tell the policy's transitions apart from human motion, and the policy gets a style reward for fooling it. The style reward replaces the hand-designed posture, air time, and foot clearance rewards, and sideways commands are narrowed to ±0.5 m/s, since the motions have little fast sideways walking (see `AMPLocomotionConfig` in [env.py](env.py)).
 
-The demos are walking clips from LAFAN1 (CC BY-NC-ND 4.0), retargeted to the G1 with [frax](https://github.com/StanfordASL/frax) (see the [tracking example](../tracking/README.md) for how to get these). The clips and time ranges are listed in [demos.py](demos.py), and mirrored copies are added to match the symmetry loss.
+The demos are about 45 minutes of standing, turning, walking, and jogging clips from [BONES-SEED](https://huggingface.co/datasets/bones-studio/seed), retargeted to the G1 with [frax](https://github.com/StanfordASL/frax). The dataset requires agreeing to its license on Hugging Face: see the frax IK docs for how to download and retarget it. The clips are chosen at random from the content name patterns in [demos.py](demos.py), and mirrored copies are added to match the symmetry loss.
 
-Half of the episodes start from a random demo frame, so that the policy also visits the states that the discriminator compares it against.
-
-The first thing to tune is `reward_scale` in `AMPConfig`. With too little style reward, the policy trades style away once it tracks the commands, and `amp/style_reward` (from 0 to 1, logged separately from the task returns) climbs early and then slides toward 0. With the style weighted as much as the task rewards, it stays around 0.35-0.4.
+The main thing to tune is `reward_scale` in `AMPConfig`. Here, the style is weighted as much as the task rewards. With less, the policy trades style away once it tracks the commands, and `amp/style_reward` (from 0 to 1, logged separately from the task returns) climbs early and then slides toward 0. With more, the policy stands still for commands that the demos rarely cover, such as slow or sideways walking.
 
 To use AMP in your own env, write a function that maps `(obs, next_obs)` to the discriminator's features, and pass an `AMP` from `asl_rl.extras.amp` (config, discriminator, demos, and this function) to the `OnPolicyRunner` as its `reward_module`. The demos are an array of the same features, with one row per transition.
 
