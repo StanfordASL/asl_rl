@@ -36,7 +36,7 @@ The `[all]` flag on installation, by default, installs all backends, cuda13-comp
 
 - (Continuous) cartpole, based on the [cartpole example from `mjlab`](https://github.com/mujocolab/mjlab/tree/8bb2bc9e187797689ec82c78c35019afd2fd0376/src/mjlab/tasks/cartpole). 
 - Humanoid whole-body tracking (BeyondMimic), also based on the [tracking example from `mjlab`](https://github.com/mujocolab/mjlab/tree/a982b2105607524dd5f3567e12ae6cbc325113de/src/mjlab/tasks/tracking)
-- Humanoid velocity-tracking locomotion, based on the [velocity example from `mjlab`](https://github.com/mujocolab/mjlab/tree/main/src/mjlab/tasks/velocity)
+- Humanoid locomotion, somewhat based on the [velocity example from `mjlab`](https://github.com/mujocolab/mjlab/tree/a982b2105607524dd5f3567e12ae6cbc325113de/src/mjlab/tasks/velocity) but with some extensions
 
 ### Cartpole
 
@@ -52,7 +52,7 @@ Check out [examples/tracking/README.md](examples/tracking/README.md) for more in
 
 ### Humanoid Locomotion
 
-Walking on flat ground, following joystick-style velocity commands. This uses the same G1 model and `mjx-warp` setup as the tracking example, but needs no motion data, so it's the quickest way to get a humanoid policy running. Optionally, it can also use an adversarial motion prior (AMP) to learn a more natural gait from human walking data.
+This example shows how to use `asl-rl` with more advanced methods than just vanila PPO: for instance, [AMP](https://arxiv.org/abs/2104.02180).
 
 Check out [examples/locomotion/README.md](examples/locomotion/README.md) for more info!
 

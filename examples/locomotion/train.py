@@ -72,10 +72,7 @@ def main():
     amp = None
     if args.amp:
         amp = AMP(
-            # Weighted like the env's rewards (scaled by the timestep), and as much
-            # as the task rewards, which sum to at most 6 per step. With less, the
-            # policy trades style away once it tracks the commands, and with more,
-            # it stands still for commands the demos rarely cover
+            # Weighted as much as the task rewards, which sum to at most 6 (* dt)
             cfg=AMPConfig(reward_scale=6.0 * env_cfg.ctrl_dt),
             discriminator=MLP(
                 1,

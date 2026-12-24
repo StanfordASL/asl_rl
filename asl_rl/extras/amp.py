@@ -3,9 +3,6 @@
 A discriminator learns to tell the policy's transitions apart from those in a
 motion dataset (the demos), and the policy is rewarded for fooling it. See
 Peng et al. 2021, https://arxiv.org/abs/2104.02180
-
-This is a RewardModule: between collecting a rollout and the PPO update, the runner
-adds the style reward to the task reward.
 """
 
 from collections.abc import Callable
