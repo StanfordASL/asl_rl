@@ -23,9 +23,9 @@ from asl_rl.env import (
     check_mirror,
     step_with_autoreset,
 )
+from asl_rl.learned_reward import LearnedReward
 from asl_rl.model import MLP, ActorCritic
 from asl_rl.normalizer import Normalizer
-from asl_rl.reward_module import RewardModule
 from asl_rl.utils import replicate_attrs, tree_to_float32
 
 
@@ -48,7 +48,7 @@ class RunnerState(NamedTuple):
     obs: Observation
     episode_stats: EpisodeStats
     key: jax.Array
-    reward_state: Any = None  # of the reward module. None if disabled
+    learned_reward_state: Any = None  # None if disabled
 
 
 RUNNER_STATE_PARTITION_SPECS = RunnerState(
@@ -58,7 +58,7 @@ RUNNER_STATE_PARTITION_SPECS = RunnerState(
     obs=P(DEVICE_AXIS),
     episode_stats=P(DEVICE_AXIS),
     key=P(),
-    reward_state=P(),
+    learned_reward_state=P(),
 )
 
 
@@ -71,13 +71,13 @@ class OnPolicyRunner:
         critic: nn.Module,
         log_dir: str | os.PathLike,
         logger: Any = None,  # anything with log(data, step) and save(path)
-        reward_module: RewardModule | None = None,  # learned reward, e.g. AMP
+        learned_reward: LearnedReward | None = None,  # e.g. AMP
     ):
         self.cfg = cfg
         self.log_dir = str(log_dir)
         self.logger = logger
         self.env = env
-        self.reward_module = reward_module
+        self.learned_reward = learned_reward
 
         # Set up sharding (even applies for a single device)
         available_devices = jax.local_devices()
@@ -93,7 +93,7 @@ class OnPolicyRunner:
 
         # Handle replications
         replicate_attrs(env, self.replicated)
-        replicate_attrs(reward_module, self.replicated)
+        replicate_attrs(learned_reward, self.replicated)
         self.env_ctx = jax.device_put(env.context(), self.replicated)
 
         # Seed / keys
@@ -157,10 +157,10 @@ class OnPolicyRunner:
             mask=env.obs_normalization_mask,
         )
 
-        self.reward_state = None
-        if reward_module is not None:
+        self.learned_reward_state = None
+        if learned_reward is not None:
             self.key, reward_key = jax.random.split(self.key)
-            self.reward_state = reward_module.init(reward_key, obs_template)
+            self.learned_reward_state = learned_reward.init(reward_key, obs_template)
 
         self.current_learning_iteration = 0
 
@@ -215,16 +215,16 @@ class OnPolicyRunner:
 
         # Learned reward (for PPO only: logged returns are from the env's reward)
         ppo_rollout = rollout
-        new_reward_state = runner_state.reward_state
+        new_learned_reward_state = runner_state.learned_reward_state
         reward_metrics = {}
-        if self.reward_module is not None:
+        if self.learned_reward is not None:
             update_key, reward_key = jax.random.split(update_key)
-            new_reward_state, learned_reward, reward_metrics = (
-                self.reward_module.update(
-                    runner_state.reward_state, rollout, reward_key
+            new_learned_reward_state, learned_rewards, reward_metrics = (
+                self.learned_reward.update(
+                    runner_state.learned_reward_state, rollout, reward_key
                 )
             )
-            ppo_rollout = rollout._replace(reward=rollout.reward + learned_reward)
+            ppo_rollout = rollout._replace(reward=rollout.reward + learned_rewards)
 
         # PPO update (advantages, then minibatch SGD) and normalizer update
         new_train_state, new_normalizer, update_metrics = ppo.update(
@@ -247,7 +247,7 @@ class OnPolicyRunner:
             obs=next_obs,
             episode_stats=next_episode_stats,
             key=next_key,
-            reward_state=new_reward_state,
+            learned_reward_state=new_learned_reward_state,
         )
         return next_runner_state, all_metrics
 
@@ -267,9 +267,9 @@ class OnPolicyRunner:
         )
         self.key, training_key = jax.random.split(self.key)
 
-        # Replicate params / optimizer / normalizer / reward state / key across the mesh.
-        train_state, normalizer, reward_state = jax.tree.map(
-            jnp.copy, (self.train_state, self.normalizer, self.reward_state)
+        # Replicate params / optimizer / normalizer / learned reward / key across the mesh.
+        train_state, normalizer, learned_reward_state = jax.tree.map(
+            jnp.copy, (self.train_state, self.normalizer, self.learned_reward_state)
         )
         runner_state = RunnerState(
             train_state=jax.device_put(train_state, self.replicated),
@@ -278,7 +278,7 @@ class OnPolicyRunner:
             obs=obs,
             episode_stats=episode_stats,
             key=jax.device_put(training_key, self.replicated),
-            reward_state=jax.device_put(reward_state, self.replicated),
+            learned_reward_state=jax.device_put(learned_reward_state, self.replicated),
         )
 
         print("Compiling training loop...")
@@ -330,7 +330,7 @@ class OnPolicyRunner:
         # Commit the training state so that later learn() calls resume from it
         self.train_state = runner_state.train_state
         self.normalizer = runner_state.normalizer
-        self.reward_state = runner_state.reward_state
+        self.learned_reward_state = runner_state.learned_reward_state
         self.current_learning_iteration = last_iteration
         self.key = runner_state.key
 
@@ -368,9 +368,9 @@ class OnPolicyRunner:
             ),
             "iter": iteration,
         } | self.checkpoint_metadata
-        if self.reward_module is not None:
-            save_dict["reward_state"] = serialization.to_state_dict(
-                jax.tree.map(np.asarray, runner_state.reward_state)
+        if self.learned_reward is not None:
+            save_dict["learned_reward_state"] = serialization.to_state_dict(
+                jax.tree.map(np.asarray, runner_state.learned_reward_state)
             )
         os.makedirs(self.log_dir, exist_ok=True)
         with open(path, "wb") as f:
@@ -394,14 +394,16 @@ class OnPolicyRunner:
             self.normalizer, save_dict["normalizer"]
         )
         self.normalizer = jax.tree.map(jnp.asarray, normalizer)
-        if self.reward_module is not None:
-            if "reward_state" in save_dict:
-                reward_state = serialization.from_state_dict(
-                    self.reward_state, save_dict["reward_state"]
+        if self.learned_reward is not None:
+            if "learned_reward_state" in save_dict:
+                learned_reward_state = serialization.from_state_dict(
+                    self.learned_reward_state, save_dict["learned_reward_state"]
                 )
-                self.reward_state = jax.tree.map(jnp.asarray, reward_state)
+                self.learned_reward_state = jax.tree.map(
+                    jnp.asarray, learned_reward_state
+                )
             else:  # e.g. fine-tuning a policy that was trained without one
-                print("Checkpoint has no reward state: using a new one")
+                print("Checkpoint has no learned reward state: using a new one")
         self.current_learning_iteration = save_dict["iter"]
         # Fresh RNG stream per resume point
         self.key = jax.random.fold_in(self.key, self.current_learning_iteration)

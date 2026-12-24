@@ -100,7 +100,7 @@ def main():
     repo_dir = Path(__file__).parent.parent.parent
     log_dir = args.log_dir or repo_dir / "logs" / "locomotion"
     runner = OnPolicyRunner(
-        env, ppo_cfg, actor, critic, log_dir=log_dir, logger=logger, reward_module=amp
+        env, ppo_cfg, actor, critic, log_dir=log_dir, logger=logger, learned_reward=amp
     )
     if args.checkpoint:
         runner.load(args.checkpoint)

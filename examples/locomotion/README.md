@@ -35,7 +35,7 @@ The demos are about 45 minutes of standing, turning, walking, and jogging clips 
 
 The main thing to tune is `reward_scale` in `AMPConfig`. If it is too low, the policy trades style away once it tracks the commands (`amp/style_reward` climbs early, then slides toward 0). If it is too high, the policy stands still for commands that the demos rarely cover, such as slow or sideways walking.
 
-To use AMP in your own env, write a function that maps `(obs, next_obs)` to the discriminator's features, and pass an `AMP` from `asl_rl.extras.amp` (config, discriminator, demos, and this function) to the `OnPolicyRunner` as its `reward_module`. The demos are an array of the same features, with one row per transition.
+To use AMP in your own env, write a function that maps `(obs, next_obs)` to the discriminator's features, and pass an `AMP` from `asl_rl.extras.amp` (config, discriminator, demos, and this function) to the `OnPolicyRunner` as its `learned_reward`. The demos are an array of the same features, with one row per transition.
 
 ## Playback
 

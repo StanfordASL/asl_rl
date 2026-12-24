@@ -16,9 +16,9 @@ import optax
 from flax.training.train_state import TrainState
 
 from asl_rl.env import DEVICE_AXIS, Observation
+from asl_rl.learned_reward import LearnedReward
 from asl_rl.normalizer import Normalizer
 from asl_rl.ppo import Transition
-from asl_rl.reward_module import RewardModule
 
 # Bound on the normalized discriminator inputs (in standard deviations of the demos)
 INPUT_CLIP = 10.0
@@ -68,8 +68,8 @@ class AMPState(NamedTuple):
 
 
 @dataclass
-class AMP(RewardModule):
-    """Adversarial motion prior: pass this to the runner as its reward_module"""
+class AMP(LearnedReward):
+    """Adversarial motion prior: pass this to the runner as its learned_reward"""
 
     cfg: AMPConfig
     """Style reward and discriminator training parameters"""

@@ -38,7 +38,7 @@ class Transition(NamedTuple):
     reward: jax.Array  # (num_envs,)
     terminated: jax.Array  # (num_envs,)
     truncated: jax.Array  # (num_envs,)
-    next_obs: Observation  # raw, pre-reset (for reward modules, not used by PPO)
+    next_obs: Observation  # raw, pre-reset (for learned rewards, not used by PPO)
     next_value: jax.Array  # (num_envs,) V(s_{t+1}), from the pre-reset obs
     info: dict[str, jax.Array]  # for logging only (not used by PPO)
 
