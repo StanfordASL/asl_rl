@@ -207,11 +207,9 @@ class LocomotionEnv(Environment):
         self.home_qpos = jnp.array(model.keyframe("home").qpos)
         self.default_pose = self.home_qpos[7:]
         self.action_scale = jnp.array(g1.ACTION_SCALE)
-        lowers, uppers = model.jnt_range[1:].T
-        center, half = (lowers + uppers) / 2, (uppers - lowers) / 2
-        factor = cfg.soft_joint_pos_limit_factor
-        self.soft_lowers = jnp.array(center - half * factor)
-        self.soft_uppers = jnp.array(center + half * factor)
+        self.soft_lowers, self.soft_uppers = soft_joint_limits(
+            model, cfg.soft_joint_pos_limit_factor
+        )
         self.pose_stds = jnp.array(
             [g1.POSE_STD_STANDING, g1.POSE_STD_WALKING, g1.POSE_STD_RUNNING]
         )
@@ -308,16 +306,25 @@ class LocomotionEnv(Environment):
 
     def _reset(self, key: jax.Array, step: jax.Array):
         cfg = self.cfg
-        keys = jax.random.split(key, 8)
+        (
+            pos_key,
+            yaw_key,
+            cmd_key,
+            cmd_interval_key,
+            push_key,
+            dr_key,
+            obs_key,
+            terrain_key,
+        ) = jax.random.split(key, 8)
 
         # Home pose, at a random xy offset, height offset, and yaw
         low_xyz = jnp.array([cfg.reset_xy_range[0]] * 2 + [cfg.reset_z_range[0]])
         high_xyz = jnp.array([cfg.reset_xy_range[1]] * 2 + [cfg.reset_z_range[1]])
-        xyz = jax.random.uniform(keys[0], (3,), minval=low_xyz, maxval=high_xyz)
+        xyz = jax.random.uniform(pos_key, (3,), minval=low_xyz, maxval=high_xyz)
         if cfg.terrain is not None:
-            xy = cfg.terrain.sample_xy(keys[7])
+            xy = cfg.terrain.sample_xy(terrain_key)
             xyz = xyz.at[:2].set(xy).at[2].add(cfg.terrain.height_at(xy))
-        yaw = jax.random.uniform(keys[1], minval=-jnp.pi, maxval=jnp.pi)
+        yaw = jax.random.uniform(yaw_key, minval=-jnp.pi, maxval=jnp.pi)
         quat = mu.quat_from_euler_xyz(0.0, 0.0, yaw)
         qpos = self.home_qpos.at[:3].add(xyz).at[3:7].set(quat)
 
@@ -328,21 +335,21 @@ class LocomotionEnv(Environment):
             step=step,
             last_act=jnp.zeros(self.nu),
             air_time=jnp.zeros(2),
-            command=sample_command(keys[2], cfg),
+            command=sample_command(cmd_key, cfg),
             cmd_resample_steps=sample_steps(
-                keys[3], cfg.cmd_resample_interval_range, cfg.ctrl_dt
+                cmd_interval_key, cfg.cmd_resample_interval_range, cfg.ctrl_dt
             ),
             push_interval_steps=sample_steps(
-                keys[4], cfg.push_interval_range, cfg.ctrl_dt
+                push_key, cfg.push_interval_range, cfg.ctrl_dt
             ),
-            dr_params=sample_dr(keys[5], cfg, self.nu),
+            dr_params=sample_dr(dr_key, cfg, self.nu),
         )
         model = randomize_model(
             self.mjx_model, state.dr_params, self.torso_id, self.foot_geom_ids
         )
         data = mjx.forward(model, state.data)
         state = state.replace(data=data)
-        return self._get_obs(state, keys[6]), state
+        return self._get_obs(state, obs_key), state
 
     def step(self, key: jax.Array, state: LocomotionState, action: jax.Array, ctx=None):
         cfg = self.cfg
@@ -482,7 +489,8 @@ class LocomotionEnv(Environment):
         ang_vel = self._sensor(data, self.gyro_adr)
         # Track commanded vx, vy, wz, and keep vz, wx, wy near zero
         lin_vel_err = jnp.sum(jnp.square(lin_vel[:2] - command[:2])) + lin_vel[2] ** 2
-        ang_vel_err = (ang_vel[2] - command[2]) ** 2 + jnp.sum(jnp.square(ang_vel[:2]))
+        yaw_rate_err = (ang_vel[2] - command[2]) ** 2
+        ang_vel_err = yaw_rate_err + jnp.sum(jnp.square(ang_vel[:2]))
         torso_tilt = jnp.sum(
             jnp.square(projected_gravity(data.xquat[self.torso_id])[:2])
         )
@@ -523,13 +531,16 @@ class LocomotionEnv(Environment):
         foot_tilt = jnp.sum(jnp.linalg.norm(foot_gravity[:, :2], axis=-1))
 
         return {
-            "track_lin_vel": cfg.w_track_lin_vel
-            * jnp.exp(-lin_vel_err / cfg.std_track_lin_vel**2),
-            "track_ang_vel": cfg.w_track_ang_vel
-            * jnp.exp(-ang_vel_err / cfg.std_track_ang_vel**2),
-            "track_yaw_rate": cfg.w_track_yaw_rate
-            * jnp.exp(-((ang_vel[2] - command[2]) ** 2) / cfg.std_track_yaw_rate**2),
-            "upright": cfg.w_upright * jnp.exp(-torso_tilt / cfg.std_upright**2),
+            "track_lin_vel": exp_reward(
+                lin_vel_err, cfg.w_track_lin_vel, cfg.std_track_lin_vel
+            ),
+            "track_ang_vel": exp_reward(
+                ang_vel_err, cfg.w_track_ang_vel, cfg.std_track_ang_vel
+            ),
+            "track_yaw_rate": exp_reward(
+                yaw_rate_err, cfg.w_track_yaw_rate, cfg.std_track_yaw_rate
+            ),
+            "upright": exp_reward(torso_tilt, cfg.w_upright, cfg.std_upright),
             "pose": cfg.w_pose * jnp.exp(-pose_err),
             "action_rate": cfg.w_action_rate
             * jnp.sum(jnp.square(action - prev_action)),
@@ -667,3 +678,13 @@ def push(data: mjx.Data, step, interval, key: jax.Array, velocity) -> mjx.Data:
     kick = jax.random.uniform(key, (6,), minval=-limit, maxval=limit)
     apply = jnp.mod(step + 1, interval) == 0
     return data.replace(qvel=data.qvel.at[:6].add(jnp.where(apply, kick, 0.0)))
+
+
+def soft_joint_limits(m: mujoco.MjModel, factor: float) -> tuple[jax.Array, jax.Array]:
+    lowers, uppers = m.jnt_range[1:].T
+    center, half = (lowers + uppers) / 2, (uppers - lowers) / 2
+    return jnp.array(center - half * factor), jnp.array(center + half * factor)
+
+
+def exp_reward(err: jax.Array, weight: float, std: float) -> jax.Array:
+    return weight * jnp.exp(-err / std**2)
