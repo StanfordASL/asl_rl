@@ -15,6 +15,7 @@ from mujoco import mjx
 from terrain import Terrain
 
 from asl_rl import Environment, Observation
+from asl_rl.extras import math_utils as mu
 
 
 @dataclass(frozen=True)
@@ -266,7 +267,7 @@ class LocomotionEnv(Environment):
             xy = cfg.terrain.sample_xy(keys[7])
             xyz = xyz.at[:2].set(xy).at[2].add(cfg.terrain.height_at(xy))
         yaw = jax.random.uniform(keys[1], minval=-jnp.pi, maxval=jnp.pi)
-        quat = jnp.array([jnp.cos(yaw / 2), 0.0, 0.0, jnp.sin(yaw / 2)])
+        quat = mu.quat_from_euler_xyz(0.0, 0.0, yaw)
         qpos = self.home_qpos.at[:3].add(xyz).at[3:7].set(quat)
 
         state = LocomotionState(
@@ -469,7 +470,7 @@ class LocomotionEnv(Environment):
         low, high = cfg.air_time_range
         air_time = jnp.sum((next_state.air_time > low) & (next_state.air_time < high))
         # Keep the soles flat (sine of each foot's tilt from horizontal)
-        foot_gravity = jax.vmap(projected_gravity)(data.xquat[self.foot_body_ids])
+        foot_gravity = projected_gravity(data.xquat[self.foot_body_ids])
         foot_tilt = jnp.sum(jnp.linalg.norm(foot_gravity[:, :2], axis=-1))
 
         return {
@@ -571,10 +572,7 @@ def amp_features(amp_pose: jax.Array, next_amp_pose: jax.Array, dt: float) -> ja
 
 def projected_gravity(quat: jax.Array) -> jax.Array:
     """The world's down direction, in the frame with orientation `quat` (w, x, y, z)"""
-    w, xyz = quat[0], quat[1:]
-    down = jnp.array([0.0, 0.0, -1.0])
-    t = 2.0 * jnp.cross(xyz, down)
-    return down - w * t + jnp.cross(xyz, t)
+    return mu.quat_apply_inverse(quat, jnp.array([0.0, 0.0, -1.0]))
 
 
 def sample_command(key: jax.Array, cfg: LocomotionConfig) -> jax.Array:

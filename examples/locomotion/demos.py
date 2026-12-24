@@ -15,6 +15,8 @@ import jax.numpy as jnp
 import numpy as np
 from env import LocomotionEnv, amp_features, projected_gravity
 
+from asl_rl.extras import math_utils as mu
+
 # Content name pattern -> number of clips (about 45 min in all), chosen to cover the
 # commands: standing, turning in place, walking in all directions with starts and
 # stops, turning while walking, and some jogging
@@ -59,8 +61,7 @@ def load_demos(
             names = [str(n) for n in f["joint_names"]]
         # Match the policy's transitions, which are one control step apart
         q = resample(q, fps, env.cfg.ctrl_dt)
-        quat = q[:, 3:7] / np.linalg.norm(q[:, 3:7], axis=1, keepdims=True)
-        gravity = jax.vmap(projected_gravity)(jnp.asarray(quat))
+        gravity = projected_gravity(mu.normalize(q[:, 3:7]))
         joint_pos = q[:, [7 + names.index(n) for n in env.joint_names]]
         amp_poses = jnp.concatenate([gravity, joint_pos - env.default_pose], axis=1)
         # Human walking is not perfectly symmetric, but the policy should be

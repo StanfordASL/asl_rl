@@ -10,13 +10,13 @@ import jax
 import jax.numpy as jnp
 import mujoco
 import numpy as np
+from adaptive_sampling import AdaptiveSampler
 from flax import struct
 from motion import Motion
 from mujoco import mjx
 
 from asl_rl import ENV_AXIS, Environment, Observation
 from asl_rl.extras import math_utils as mu
-from asl_rl.extras.adaptive_sampling import AdaptiveSampler
 
 
 @dataclass(frozen=True)
