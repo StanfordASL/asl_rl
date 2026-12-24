@@ -9,7 +9,7 @@ adds the style reward to the task reward.
 """
 
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import Any, NamedTuple
 
 import flax.linen as nn
@@ -48,18 +48,14 @@ class AMPConfig:
         assert self.batch_size >= 1
         assert self.grad_penalty_coef >= 0.0
 
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
 
 class AMPState(NamedTuple):
     train_state: TrainState
     normalizer: Normalizer  # fixed, from the statistics of the demos
-    demos: jax.Array  # (num_transitions, amp_obs_dim) (not saved in checkpoints)
 
     @classmethod
     def create(cls, amp: "AMP", key: jax.Array) -> "AMPState":
-        demos = jnp.asarray(amp.demos, jnp.float32)
+        demos = amp.demos
         train_state = TrainState.create(
             apply_fn=amp.discriminator.apply,
             params=amp.discriminator.init(key, demos[0])["params"],
@@ -71,10 +67,10 @@ class AMPState(NamedTuple):
         normalizer = Normalizer.create(demos[0]).replace(
             mean=jnp.mean(demos, axis=0), var=jnp.var(demos, axis=0)
         )
-        return cls(train_state=train_state, normalizer=normalizer, demos=demos)
+        return cls(train_state=train_state, normalizer=normalizer)
 
 
-@dataclass(frozen=True)
+@dataclass
 class AMP(RewardModule):
     """Adversarial motion prior: pass this to the runner as its reward_module"""
 
@@ -88,6 +84,9 @@ class AMP(RewardModule):
     """Maps one env's (obs, next_obs) to its AMP observation, with the same features as
     the demos. Usually from the critic obs, which has no noise"""
 
+    def __post_init__(self):
+        self.demos = jnp.asarray(self.demos, jnp.float32)
+
     def init(self, key: jax.Array, obs_template: Observation) -> AMPState:
         _check_amp_shapes(self, obs_template)
         return AMPState.create(self, key)
@@ -98,17 +97,11 @@ class AMP(RewardModule):
         # Note: next_obs is pre-reset, so these never span two episodes
         amp_obs = jax.vmap(jax.vmap(self.observation_fn))(rollout.obs, rollout.next_obs)
         style_rewards = style_reward(state, amp_obs)
-        new_state, metrics = update_discriminator(state, amp_obs, key, self.cfg)
+        new_state, metrics = update_discriminator(
+            state, amp_obs, self.demos, key, self.cfg
+        )
         metrics["amp/style_reward"] = jnp.mean(style_rewards)
         return new_state, self.cfg.reward_scale * style_rewards, metrics
-
-    def to_checkpoint(self, state: AMPState) -> dict[str, Any]:
-        state = state._replace(demos=None)
-        return {"cfg": self.cfg.to_dict(), "state": super().to_checkpoint(state)}
-
-    def from_checkpoint(self, state: AMPState, saved: dict[str, Any]) -> AMPState:
-        restored = super().from_checkpoint(state._replace(demos=None), saved["state"])
-        return restored._replace(demos=state.demos)
 
 
 def style_reward(amp_state: AMPState, amp_obs: jax.Array) -> jax.Array:
@@ -152,13 +145,13 @@ def discriminator_loss_fn(
 def update_discriminator(
     amp_state: AMPState,
     policy_obs: jax.Array,  # (num_steps, num_envs, amp_obs_dim)
+    demos: jax.Array,  # (num_transitions, amp_obs_dim)
     key: jax.Array,
     cfg: AMPConfig,
 ) -> tuple[AMPState, dict[str, jax.Array]]:
     num_devices = jax.lax.axis_size(DEVICE_AXIS)
     assert cfg.batch_size % num_devices == 0
     batch_size = cfg.batch_size // num_devices
-    demos = amp_state.demos
 
     # Flatten (num_steps, num_envs, *) into a single batch axis
     policy_obs = policy_obs.reshape(-1, policy_obs.shape[-1])

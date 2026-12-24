@@ -93,6 +93,7 @@ class OnPolicyRunner:
 
         # Handle replications
         replicate_attrs(env, self.replicated)
+        replicate_attrs(reward_module, self.replicated)
         self.env_ctx = jax.device_put(env.context(), self.replicated)
 
         # Seed / keys
@@ -368,8 +369,8 @@ class OnPolicyRunner:
             "iter": iteration,
         } | self.checkpoint_metadata
         if self.reward_module is not None:
-            save_dict["reward_module"] = self.reward_module.to_checkpoint(
-                runner_state.reward_state
+            save_dict["reward_state"] = serialization.to_state_dict(
+                jax.tree.map(np.asarray, runner_state.reward_state)
             )
         os.makedirs(self.log_dir, exist_ok=True)
         with open(path, "wb") as f:
@@ -394,13 +395,13 @@ class OnPolicyRunner:
         )
         self.normalizer = jax.tree.map(jnp.asarray, normalizer)
         if self.reward_module is not None:
-            if "reward_module" in save_dict:
-                reward_state = self.reward_module.from_checkpoint(
-                    self.reward_state, save_dict["reward_module"]
+            if "reward_state" in save_dict:
+                reward_state = serialization.from_state_dict(
+                    self.reward_state, save_dict["reward_state"]
                 )
                 self.reward_state = jax.tree.map(jnp.asarray, reward_state)
             else:  # e.g. fine-tuning a policy that was trained without one
-                print("Checkpoint has no reward module state: using a new one")
+                print("Checkpoint has no reward state: using a new one")
         self.current_learning_iteration = save_dict["iter"]
         # Fresh RNG stream per resume point
         self.key = jax.random.fold_in(self.key, self.current_learning_iteration)
