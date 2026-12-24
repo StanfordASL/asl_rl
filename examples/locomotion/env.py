@@ -58,7 +58,6 @@ class LocomotionConfig:
     w_foot_slip: float = -0.1
     w_foot_clearance: float = -2.0
     w_air_time: float = 0.25
-    w_soft_landing: float = 0.0
     w_foot_tilt: float = -1.0
     std_track_lin_vel: float = 0.5
     std_track_ang_vel: float = 0.5
@@ -360,11 +359,6 @@ class LocomotionEnv(Environment):
     def _foot_contact(self, data: mjx.Data) -> jax.Array:
         return (data.sensordata[self.contact_adrs] > 0).astype(jnp.float32)
 
-    def _foot_force(self, data: mjx.Data) -> jax.Array:
-        # Net contact force magnitude, which follows the "found" count
-        force = data.sensordata[self.contact_adrs[:, None] + np.arange(1, 4)]
-        return jnp.linalg.norm(force, axis=-1)
-
     def _ground_height(self, xy: jax.Array) -> jax.Array:
         if self.cfg.terrain is None:
             return jnp.zeros(xy.shape[:-1])
@@ -459,9 +453,8 @@ class LocomotionEnv(Environment):
         )
 
         # Feet: no slipping while in contact, lift to the target height while
-        # swinging (weighted by foot speed), take steps (reward each foot while
-        # its air time is in range), and land softly, but only when commanded
-        # to move
+        # swinging (weighted by foot speed), and take steps (reward each foot
+        # while its air time is in range), but only when commanded to move
         moving = speed > cfg.foot_cmd_threshold
         contact = self._foot_contact(data)
         foot_speed = jnp.linalg.norm(self._foot_vel(data)[:, :2], axis=-1)
@@ -475,9 +468,6 @@ class LocomotionEnv(Environment):
         )
         low, high = cfg.air_time_range
         air_time = jnp.sum((next_state.air_time > low) & (next_state.air_time < high))
-        # Landing: in contact now, but was in the air on the previous step
-        landing = contact * (state.air_time > 0)
-        landing_force = jnp.sum(self._foot_force(data) * landing)
         # Keep the soles flat (sine of each foot's tilt from horizontal)
         foot_gravity = jax.vmap(projected_gravity)(data.xquat[self.foot_body_ids])
         foot_tilt = jnp.sum(jnp.linalg.norm(foot_gravity[:, :2], axis=-1))
@@ -502,7 +492,6 @@ class LocomotionEnv(Environment):
             "foot_slip": cfg.w_foot_slip * moving * foot_slip,
             "foot_clearance": cfg.w_foot_clearance * moving * foot_clearance,
             "air_time": cfg.w_air_time * moving * air_time,
-            "soft_landing": cfg.w_soft_landing * moving * landing_force,
             "foot_tilt": cfg.w_foot_tilt * foot_tilt,
         }
 
@@ -533,7 +522,7 @@ def load_model(sim_dt: float, terrain: Terrain | None = None) -> mujoco.MjModel:
             objname=body,
             reftype=mujoco.mjtObj.mjOBJ_BODY,  # Any world geom (floor, terrain)
             refname="world",
-            intprm=[3, 3, 1],  # data="found force", reduce="netforce", num=1
+            intprm=[1, 0, 1],  # data="found", reduce="none", num=1
         )
     model = spec.compile()
     model.opt.timestep = sim_dt
