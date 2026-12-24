@@ -4,6 +4,7 @@ Based on the velocity task in MJLab
 """
 
 from dataclasses import dataclass
+from typing import Any, NamedTuple
 
 import g1_constants as g1
 import jax
@@ -107,6 +108,55 @@ class AMPLocomotionConfig(LocomotionConfig):
     w_air_time: float = 0.0
 
 
+class ActorObs(NamedTuple):
+    """Terms of the actor observation, which are concatenated in this order"""
+
+    base_ang_vel: Any
+    projected_gravity: Any
+    joint_pos: Any  # relative to the default pose
+    joint_vel: Any
+    last_action: Any
+    command: Any
+
+    @classmethod
+    def split(cls, obs: jax.Array, nu: int) -> "ActorObs":
+        """Recover the terms from a concatenated observation"""
+        sizes = cls(
+            base_ang_vel=3,
+            projected_gravity=3,
+            joint_pos=nu,
+            joint_vel=nu,
+            last_action=nu,
+            command=3,
+        )
+        return cls(*jnp.split(obs, np.cumsum(sizes)[:-1]))
+
+
+class PrivilegedObs(NamedTuple):
+    """Terms that only the critic observes, concatenated in this order
+
+    The critic observation is the actor's terms (without noise or bias), then these
+    """
+
+    base_lin_vel: Any  # not reliably measured on hardware
+    foot_friction: Any
+    encoder_bias: Any
+    foot_contact: Any  # (left, right)
+    air_time: Any  # (left, right)
+
+    @classmethod
+    def split(cls, obs: jax.Array, nu: int) -> "PrivilegedObs":
+        """Recover the terms from a concatenated observation"""
+        sizes = cls(
+            base_lin_vel=3,
+            foot_friction=1,
+            encoder_bias=nu,
+            foot_contact=2,
+            air_time=2,
+        )
+        return cls(*jnp.split(obs, np.cumsum(sizes)[:-1]))
+
+
 @struct.dataclass
 class DRParams:
     """Sampled domain randomization parameters for a single env"""
@@ -199,46 +249,47 @@ class LocomotionEnv(Environment):
         # (polar) vectors, and the x and z components of angular velocities
         polar, axial = jnp.array([1.0, -1.0, 1.0]), jnp.array([-1.0, 1.0, -1.0])
         joints = self.mirror_action
-        nu = self.nu
 
         def mirror_actor(x):
-            ang_vel, gravity, pos, vel, act, cmd = jnp.split(
-                x, np.cumsum([3, 3, nu, nu, nu])
-            )
+            terms = ActorObs.split(x, self.nu)
             return jnp.concatenate(
-                [
-                    ang_vel * axial,
-                    gravity * polar,
-                    joints(pos),
-                    joints(vel),
-                    joints(act),
-                    cmd * jnp.array([1.0, -1.0, -1.0]),  # vx, vy, wz
-                ]
+                ActorObs(
+                    base_ang_vel=terms.base_ang_vel * axial,
+                    projected_gravity=terms.projected_gravity * polar,
+                    joint_pos=joints(terms.joint_pos),
+                    joint_vel=joints(terms.joint_vel),
+                    last_action=joints(terms.last_action),
+                    command=terms.command * jnp.array([1.0, -1.0, -1.0]),  # vx, vy, wz
+                )
             )
 
-        # The critic is the base linear velocity, the clean actor obs, then
-        # friction, encoder bias, and (left, right) foot contact and air time
-        n = 3 + obs.actor.shape[-1]
-        lin_vel, actor_part, friction, bias, feet = jnp.split(
-            obs.critic, [3, n, n + 1, n + 1 + nu]
-        )
+        def mirror_privileged(x):
+            terms = PrivilegedObs.split(x, self.nu)
+            return jnp.concatenate(
+                PrivilegedObs(
+                    base_lin_vel=terms.base_lin_vel * polar,
+                    foot_friction=terms.foot_friction,
+                    encoder_bias=joints(terms.encoder_bias),
+                    foot_contact=terms.foot_contact[::-1],
+                    air_time=terms.air_time[::-1],
+                )
+            )
+
+        clean_actor, privileged = jnp.split(obs.critic, [obs.actor.shape[-1]])
         critic = jnp.concatenate(
-            [
-                lin_vel * polar,
-                mirror_actor(actor_part),
-                friction,
-                joints(bias),
-                feet.reshape(2, 2)[:, ::-1].ravel(),
-            ]
+            [mirror_actor(clean_actor), mirror_privileged(privileged)]
         )
         return Observation(actor=mirror_actor(obs.actor), critic=critic)
 
     def amp_observation(self, obs: Observation, next_obs: Observation) -> jax.Array:
         # What the AMP discriminator sees of a transition (see also: amp_features).
-        # The projected gravity and joint positions are adjacent in the critic obs,
-        # after the base linear and angular velocities
-        amp_pose, next_amp_pose = (o.critic[6 : 9 + self.nu] for o in (obs, next_obs))
-        return amp_features(amp_pose, next_amp_pose, self.cfg.ctrl_dt)
+        # From the actor's terms in the critic obs, which have no noise
+        def amp_pose(o):
+            clean_actor = o.critic[: o.actor.shape[-1]]
+            terms = ActorObs.split(clean_actor, self.nu)
+            return jnp.concatenate([terms.projected_gravity, terms.joint_pos])
+
+        return amp_features(amp_pose(obs), amp_pose(next_obs), self.cfg.ctrl_dt)
 
     def mirror_amp_pose(self, amp_pose: jax.Array) -> jax.Array:
         gravity, joint_pos = amp_pose[:3], amp_pose[3:]
@@ -382,39 +433,37 @@ class LocomotionEnv(Environment):
         joint_vel = data.qvel[6:]
 
         keys = jax.random.split(key, 4)
-        actor = actor_observation(
-            noisy(ang_vel, cfg.noise_base_ang_vel, keys[0]),
-            noisy(gravity, cfg.noise_projected_gravity, keys[1]),
-            # The actor reads biased encoders; the critic the true joint positions
-            noisy(
-                joint_pos_rel + state.dr_params.encoder_bias,
-                cfg.noise_joint_pos,
-                keys[2],
-            ),
-            noisy(joint_vel, cfg.noise_joint_vel, keys[3]),
-            state.last_act,
-            state.command,
-        )
-
-        # Privileged critic, including the base linear velocity, which is not
-        # reliably measured on hardware
-        critic = jnp.concatenate(
-            [
-                lin_vel,
-                actor_observation(
-                    ang_vel,
-                    gravity,
-                    joint_pos_rel,
-                    joint_vel,
-                    state.last_act,
-                    state.command,
+        actor = jnp.concatenate(
+            ActorObs(
+                base_ang_vel=noisy(ang_vel, cfg.noise_base_ang_vel, keys[0]),
+                projected_gravity=noisy(gravity, cfg.noise_projected_gravity, keys[1]),
+                # The actor reads biased encoders; the critic the true joint positions
+                joint_pos=noisy(
+                    joint_pos_rel + state.dr_params.encoder_bias,
+                    cfg.noise_joint_pos,
+                    keys[2],
                 ),
-                state.dr_params.foot_friction[None],
-                state.dr_params.encoder_bias,
-                self._foot_contact(data),
-                state.air_time,
-            ]
+                joint_vel=noisy(joint_vel, cfg.noise_joint_vel, keys[3]),
+                last_action=state.last_act,
+                command=state.command,
+            )
         )
+        clean_actor = ActorObs(
+            base_ang_vel=ang_vel,
+            projected_gravity=gravity,
+            joint_pos=joint_pos_rel,
+            joint_vel=joint_vel,
+            last_action=state.last_act,
+            command=state.command,
+        )
+        privileged = PrivilegedObs(
+            base_lin_vel=lin_vel,
+            foot_friction=state.dr_params.foot_friction[None],
+            encoder_bias=state.dr_params.encoder_bias,
+            foot_contact=self._foot_contact(data),
+            air_time=state.air_time,
+        )
+        critic = jnp.concatenate([*clean_actor, *privileged])
 
         def clean(x):
             return jnp.clip(jnp.nan_to_num(x), -cfg.obs_clip, cfg.obs_clip).astype(
@@ -537,26 +586,6 @@ def mirror_name(name: str) -> str:
     if name.startswith("right_"):
         return "left_" + name.removeprefix("right_")
     return name
-
-
-def actor_observation(
-    base_ang_vel: jax.Array,
-    projected_gravity: jax.Array,
-    joint_pos: jax.Array,
-    joint_vel: jax.Array,
-    last_action: jax.Array,
-    command: jax.Array,
-) -> jax.Array:
-    return jnp.concatenate(
-        [
-            base_ang_vel,
-            projected_gravity,
-            joint_pos,
-            joint_vel,
-            last_action,
-            command,
-        ]
-    )
 
 
 def amp_features(amp_pose: jax.Array, next_amp_pose: jax.Array, dt: float) -> jax.Array:

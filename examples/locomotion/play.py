@@ -25,7 +25,7 @@ import jax.numpy as jnp
 import mujoco
 import mujoco.viewer
 import numpy as np
-from env import LocomotionConfig, actor_observation, load_model, projected_gravity
+from env import ActorObs, LocomotionConfig, load_model, projected_gravity
 from terrain import Terrain
 
 from asl_rl import latest_checkpoint, load_policy
@@ -66,13 +66,15 @@ def main():
 
     @jax.jit
     def act(ang_vel, quat, joint_pos, joint_vel, last_action, command):
-        obs = actor_observation(
-            ang_vel,
-            projected_gravity(quat),
-            joint_pos,
-            joint_vel,
-            last_action,
-            command,
+        obs = jnp.concatenate(
+            ActorObs(
+                base_ang_vel=ang_vel,
+                projected_gravity=projected_gravity(quat),
+                joint_pos=joint_pos,
+                joint_vel=joint_vel,
+                last_action=last_action,
+                command=command,
+            )
         )
         obs = jnp.clip(jnp.nan_to_num(obs), -cfg.obs_clip, cfg.obs_clip)
         return policy(obs.astype(jnp.float32))
