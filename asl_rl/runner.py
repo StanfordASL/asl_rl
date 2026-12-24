@@ -44,7 +44,7 @@ class EpisodeStats(NamedTuple):
 class RunnerState(NamedTuple):
     train_state: TrainState
     normalizer: Normalizer
-    env_state: Any
+    env_state: State
     obs: Observation
     episode_stats: EpisodeStats
     key: jax.Array
@@ -416,7 +416,7 @@ def _collect_rollout(
     step_fn: Any,  # vectorized, auto-resetting env step
     train_state: TrainState,
     normalizer: Normalizer,
-    env_state: Any,
+    env_state: State,
     obs: Observation,
     episode_stats: EpisodeStats,
     key: jax.Array,
