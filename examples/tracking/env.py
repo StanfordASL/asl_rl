@@ -17,7 +17,6 @@ from mujoco import mjx
 from asl_rl import ENV_AXIS, Environment, Observation
 from asl_rl.extras import math_utils as mu
 from asl_rl.extras.adaptive_sampling import AdaptiveSampler
-from asl_rl.extras.domain_randomization import DomainRandomizer, DRTerm
 
 
 @dataclass(frozen=True)
@@ -85,6 +84,15 @@ class TrackingConfig:
 
 
 @struct.dataclass
+class DRParams:
+    """Sampled domain randomization parameters for a single env"""
+
+    com_offset: jax.Array
+    foot_friction: jax.Array
+    encoder_bias: jax.Array
+
+
+@struct.dataclass
 class TrackingState:
     data: mjx.Data
     start_frame: jax.Array
@@ -92,7 +100,7 @@ class TrackingState:
     last_act: jax.Array
     action_delay: jax.Array
     push_interval_steps: jax.Array
-    dr_params: dict[str, jax.Array]
+    dr_params: DRParams
     sampler_failure_ema: jax.Array
 
 
@@ -130,6 +138,8 @@ class TrackingEnv(Environment):
 
         self.body_ids = np.array([model.body(n).id for n in g1.TRACKED_BODY_NAMES])
         self.body_root_ids = jnp.array(model.body_rootid[self.body_ids])
+        self.torso_id = model.body(g1.COM_RANDOMIZATION_BODY).id
+        self.foot_geom_ids = np.array([model.geom(n).id for n in g1.FOOT_GEOM_NAMES])
         self.linvel_adr = int(model.sensor(g1.LOCAL_LINVEL_SENSOR).adr[0])
         self.gyro_adr = int(model.sensor(g1.GYRO_SENSOR).adr[0])
 
@@ -142,27 +152,6 @@ class TrackingEnv(Environment):
             uniform_ratio=cfg.adaptive_uniform_ratio,
             ema_alpha=cfg.adaptive_ema_alpha,
             pool_axis=ENV_AXIS,
-        )
-        foot_geom_ids = np.array([model.geom(n).id for n in g1.FOOT_GEOM_NAMES])
-        com_half = cfg.dr_com_offset_half
-        self.randomizer = DomainRandomizer(
-            {
-                "com_offset": DRTerm(
-                    low=tuple(-x for x in com_half),
-                    high=com_half,
-                    shape=(3,),
-                    field="body_ipos",
-                    index=model.body(g1.COM_RANDOMIZATION_BODY).id,
-                ),
-                "foot_friction": DRTerm(
-                    *cfg.dr_foot_friction_range,
-                    field="geom_friction",
-                    index=(foot_geom_ids, 0),  # tangential friction
-                    operation="set",
-                ),
-                # Not part of the model: applied to the ctrl and the actor obs
-                "encoder_bias": DRTerm(*cfg.dr_encoder_bias_range, shape=(self.nu,)),
-            }
         )
 
     @property
@@ -200,8 +189,10 @@ class TrackingEnv(Environment):
             key, 6
         )
 
-        dr_params = self.randomizer.sample(dr_key)
-        model = self.randomizer.randomize_model(self.mjx_model, dr_params)
+        dr_params = sample_dr(dr_key, cfg, self.nu)
+        model = randomize_model(
+            self.mjx_model, dr_params, self.torso_id, self.foot_geom_ids
+        )
         frame = self.sampler.sample(failure_ema, frame_key)
         qpos, qvel = reference_state(
             self.motion[frame], cfg, self.soft_lowers, self.soft_uppers, rsi_key
@@ -231,7 +222,9 @@ class TrackingEnv(Environment):
 
     def step(self, key: jax.Array, state: TrackingState, action: jax.Array, ctx=None):
         push_key, obs_key = jax.random.split(key)
-        model = self.randomizer.randomize_model(self.mjx_model, state.dr_params)
+        model = randomize_model(
+            self.mjx_model, state.dr_params, self.torso_id, self.foot_geom_ids
+        )
         data = push(
             state.data,
             state.step,
@@ -283,7 +276,7 @@ class TrackingEnv(Environment):
             ctrl = (
                 self.default_pose
                 + delayed * self.action_scale
-                - state.dr_params["encoder_bias"]
+                - state.dr_params.encoder_bias
             )
             return mjx.step(model, d.replace(ctrl=ctrl)), None
 
@@ -318,7 +311,7 @@ class TrackingEnv(Environment):
             noisy(ang_vel, cfg.noise_base_ang_vel, keys[1]),
             # The actor reads biased encoders; the critic the true joint positions
             noisy(
-                joint_pos_rel + state.dr_params["encoder_bias"],
+                joint_pos_rel + state.dr_params.encoder_bias,
                 cfg.noise_joint_pos,
                 keys[2],
             ),
@@ -560,6 +553,35 @@ def reference_state(
     # Free-joint angular velocity is in the body frame
     ang_vel_b = mu.quat_apply_inverse(root_quat, ang_vel)
     return qpos, jnp.concatenate([lin_vel, ang_vel_b, ref_motion.joint_vel])
+
+
+def sample_dr(key: jax.Array, cfg: TrackingConfig, nu: int) -> DRParams:
+    """Sample one env's domain randomization parameters"""
+    com_key, friction_key, bias_key = jax.random.split(key, 3)
+    com_half = jnp.array(cfg.dr_com_offset_half)
+    friction_low, friction_high = cfg.dr_foot_friction_range
+    bias_low, bias_high = cfg.dr_encoder_bias_range
+    return DRParams(
+        com_offset=jax.random.uniform(com_key, (3,), minval=-com_half, maxval=com_half),
+        foot_friction=jax.random.uniform(
+            friction_key, minval=friction_low, maxval=friction_high
+        ),
+        encoder_bias=jax.random.uniform(
+            bias_key, (nu,), minval=bias_low, maxval=bias_high
+        ),
+    )
+
+
+def randomize_model(
+    model: mjx.Model, dr_params: DRParams, torso_id: int, foot_geom_ids: np.ndarray
+) -> mjx.Model:
+    """Copy of the model with the torso CoM and foot friction randomized"""
+    body_ipos = model.body_ipos.at[torso_id].add(dr_params.com_offset)
+    # Index 0 is the tangential friction
+    geom_friction = model.geom_friction.at[foot_geom_ids, 0].set(
+        dr_params.foot_friction
+    )
+    return model.tree_replace({"body_ipos": body_ipos, "geom_friction": geom_friction})
 
 
 def push(data: mjx.Data, step, interval, key: jax.Array, velocity) -> mjx.Data:

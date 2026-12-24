@@ -15,7 +15,6 @@ from mujoco import mjx
 from terrain import Terrain
 
 from asl_rl import Environment, Observation
-from asl_rl.extras.domain_randomization import DomainRandomizer, DRTerm
 
 
 @dataclass(frozen=True)
@@ -109,6 +108,15 @@ class AMPLocomotionConfig(LocomotionConfig):
 
 
 @struct.dataclass
+class DRParams:
+    """Sampled domain randomization parameters for a single env"""
+
+    com_offset: jax.Array
+    foot_friction: jax.Array
+    encoder_bias: jax.Array
+
+
+@struct.dataclass
 class LocomotionState:
     data: mjx.Data
     step: jax.Array
@@ -116,7 +124,7 @@ class LocomotionState:
     command: jax.Array
     cmd_resample_steps: jax.Array
     push_interval_steps: jax.Array
-    dr_params: dict[str, jax.Array]
+    dr_params: DRParams
     # Time since each foot left the ground (0 while in contact)
     air_time: jax.Array
 
@@ -168,27 +176,7 @@ class LocomotionEnv(Environment):
         self.foot_body_ids = np.array([model.body(n).id for n in g1.FOOT_BODY_NAMES])
         self.root_id = int(model.body_rootid[self.foot_body_ids[0]])
         self.foot_site_ids = np.array([model.site(n).id for n in g1.FOOT_SITE_NAMES])
-        foot_geom_ids = np.array([model.geom(n).id for n in g1.FOOT_GEOM_NAMES])
-        com_half = cfg.dr_com_offset_half
-        self.randomizer = DomainRandomizer(
-            {
-                "com_offset": DRTerm(
-                    low=tuple(-x for x in com_half),
-                    high=com_half,
-                    shape=(3,),
-                    field="body_ipos",
-                    index=self.torso_id,
-                ),
-                "foot_friction": DRTerm(
-                    *cfg.dr_foot_friction_range,
-                    field="geom_friction",
-                    index=(foot_geom_ids, 0),  # tangential friction
-                    operation="set",
-                ),
-                # Not part of the model: applied to the ctrl and the actor obs
-                "encoder_bias": DRTerm(*cfg.dr_encoder_bias_range, shape=(self.nu,)),
-            }
-        )
+        self.foot_geom_ids = np.array([model.geom(n).id for n in g1.FOOT_GEOM_NAMES])
 
         # Left-right mirroring: swap each joint with its counterpart, and flip
         # the sign of roll and yaw joints (pitch joints are unchanged)
@@ -296,9 +284,11 @@ class LocomotionEnv(Environment):
             push_interval_steps=sample_steps(
                 keys[4], cfg.push_interval_range, cfg.ctrl_dt
             ),
-            dr_params=self.randomizer.sample(keys[5]),
+            dr_params=sample_dr(keys[5], cfg, self.nu),
         )
-        model = self.randomizer.randomize_model(self.mjx_model, state.dr_params)
+        model = randomize_model(
+            self.mjx_model, state.dr_params, self.torso_id, self.foot_geom_ids
+        )
         data = mjx.forward(model, state.data)
         state = state.replace(data=data)
         return self._get_obs(state, keys[6]), state
@@ -349,11 +339,13 @@ class LocomotionEnv(Environment):
         return obs, next_state, reward, terminated, truncated, info
 
     def _sim_step(self, data: mjx.Data, state: LocomotionState, action) -> mjx.Data:
-        model = self.randomizer.randomize_model(self.mjx_model, state.dr_params)
+        model = randomize_model(
+            self.mjx_model, state.dr_params, self.torso_id, self.foot_geom_ids
+        )
         ctrl = (
             self.default_pose
             + action * self.action_scale
-            - state.dr_params["encoder_bias"]
+            - state.dr_params.encoder_bias
         )
 
         def substep(d, _):
@@ -400,7 +392,7 @@ class LocomotionEnv(Environment):
             noisy(gravity, cfg.noise_projected_gravity, keys[1]),
             # The actor reads biased encoders; the critic the true joint positions
             noisy(
-                joint_pos_rel + state.dr_params["encoder_bias"],
+                joint_pos_rel + state.dr_params.encoder_bias,
                 cfg.noise_joint_pos,
                 keys[2],
             ),
@@ -422,8 +414,8 @@ class LocomotionEnv(Environment):
                     state.last_act,
                     state.command,
                 ),
-                state.dr_params["foot_friction"][None],
-                state.dr_params["encoder_bias"],
+                state.dr_params.foot_friction[None],
+                state.dr_params.encoder_bias,
                 self._foot_contact(data),
                 state.air_time,
             ]
@@ -622,6 +614,35 @@ def sample_steps(key: jax.Array, time_range: tuple[float, float], dt: float):
 
 def noisy(x: jax.Array, scale: float, key: jax.Array) -> jax.Array:
     return x + jax.random.uniform(key, x.shape, minval=-scale, maxval=scale)
+
+
+def sample_dr(key: jax.Array, cfg: LocomotionConfig, nu: int) -> DRParams:
+    """Sample one env's domain randomization parameters"""
+    com_key, friction_key, bias_key = jax.random.split(key, 3)
+    com_half = jnp.array(cfg.dr_com_offset_half)
+    friction_low, friction_high = cfg.dr_foot_friction_range
+    bias_low, bias_high = cfg.dr_encoder_bias_range
+    return DRParams(
+        com_offset=jax.random.uniform(com_key, (3,), minval=-com_half, maxval=com_half),
+        foot_friction=jax.random.uniform(
+            friction_key, minval=friction_low, maxval=friction_high
+        ),
+        encoder_bias=jax.random.uniform(
+            bias_key, (nu,), minval=bias_low, maxval=bias_high
+        ),
+    )
+
+
+def randomize_model(
+    model: mjx.Model, dr_params: DRParams, torso_id: int, foot_geom_ids: np.ndarray
+) -> mjx.Model:
+    """Copy of the model with the torso CoM and foot friction randomized"""
+    body_ipos = model.body_ipos.at[torso_id].add(dr_params.com_offset)
+    # Index 0 is the tangential friction
+    geom_friction = model.geom_friction.at[foot_geom_ids, 0].set(
+        dr_params.foot_friction
+    )
+    return model.tree_replace({"body_ipos": body_ipos, "geom_friction": geom_friction})
 
 
 def push(data: mjx.Data, step, interval, key: jax.Array, velocity) -> mjx.Data:
