@@ -27,50 +27,124 @@ class Environment:
     # Required methods
 
     def reset(self, key: jax.Array, ctx=None) -> tuple[Observation, State]:
+        """Reset the environment
+
+        Args:
+            key (jax.Array): JAX random key
+            ctx (Any, optional): Optional additional static data/context that is not
+                closed over in the compiled code. Defaults to None.
+
+        Returns:
+            reset_obs (Observation): The observation at the reset state
+            reset_state (State): The reset state
+        """
         raise NotImplementedError
 
     def step(
         self, key: jax.Array, state: State, action: jax.Array, ctx=None
-    ) -> tuple[Observation, State, float, bool, bool, dict[str, Any]]:
+    ) -> tuple[Observation, State, jax.Array, jax.Array, jax.Array, dict[str, Any]]:
+        """Step the environment
+
+        Args:
+            key (jax.Array): JAX random key
+            state (State): Environment state. This can be any pytree, depending on
+                how your env holds state info
+            action (jax.Array): Action to take, of size action_dim
+            ctx (Any, optional): Optional additional static data/context that is not
+                closed over in the compiled code. Defaults to None.
+
+        Returns:
+            obs (Observation): The observation at the next state
+            next_state (State): The next state
+            reward (jax.Array): The reward at the next state (scalar)
+            terminated (jax.Array): Whether this step resulted in a termination (bool)
+            truncated (jax.Array): Whether this step resulted in a truncation (bool)
+            info (dict[str, Any]): Additional info (for logging metrics, etc.)
+        """
         raise NotImplementedError
 
     @property
     def action_dim(self) -> int:
+        """Action dimension"""
         raise NotImplementedError
 
     # Advanced / optional methods
 
-    def context(self):
-        # (Advanced feature) Static data that is not closed over
-        # Usually None for most envs, unless using a large dataset
-        # NOTE: This might not be needed after jax>=0.12.1 (handled
-        # automatically, see docs on JAX_USE_SIMPLIFIED_JAXPR_CONSTANTS)
+    # NOTE: This might not be needed after jax>=0.12.1 (handled
+    # automatically, see docs on JAX_USE_SIMPLIFIED_JAXPR_CONSTANTS)
+    def context(self) -> Any | None:
+        """Static data passed to the step/reset methods that is not closed over
+        [advanced feature]
+
+        This is usually None for most envs, unless using a large dataset
+
+        Returns:
+            Any | None: Env context. Defaults to None.
+        """
         return None
 
     def reset_from(
         self, key: jax.Array, state: State, ctx=None
     ) -> tuple[Observation, State]:
-        # (Advanced feature) Reset given the final state of the previous episode
-        # This is necessary for cross-episode stats (for instance, adaptive RSI
-        # which continually tracks the states at which failures occur)
+        """Reset given the final state of the previous episode
+        [advanced feature]
+
+        This is necessary for cross-episode stats (for instance, adaptive RSI
+        which continually tracks the states at which failures occur)
+
+        Args:
+            key (jax.Array): JAX random key
+            state (State): Environment state. This can be any pytree, depending on
+                how your env holds state info
+            ctx (Any, optional): Optional additional static data/context that is not
+                closed over in the compiled code. Defaults to None.
+
+        Returns:
+            reset_obs (Observation): The observation at the reset state
+            reset_state (State): The reset state
+        """
         del state  # Default implementation just reverts to standard reset()
         return self.reset(key, ctx)
 
     def mirror_observation(self, obs: Observation) -> Observation:
-        # (Optional, for symmmetry) Reflect an observation across the
-        # env's symmetry plane. See also: mirror_action
+        """Reflect an observation across the env's symmetry plane
+        [advanced feature]
+
+        Note that this only applies if symmetry is enabled in the PPO config.
+        See also: mirror_action
+
+        Args:
+            obs (Observation): The observation to mirror
+
+        Returns:
+            Observation: Mirrored observation
+        """
         raise NotImplementedError
 
     def mirror_action(self, action: jax.Array) -> jax.Array:
-        # (Optional, for symmmetry) Reflect an action across the
-        # env's symmetry plane. See also: mirror_observation
+        """Reflect an action across the env's symmetry plane
+        [advanced feature]
+
+        Note that this only applies if symmetry is enabled in the PPO config.
+        See also: mirror_observation
+
+        Args:
+            action (jax.Array): The action to mirror
+
+        Returns:
+            jax.Array: Mirrored action
+        """
         raise NotImplementedError
 
     @property
     def obs_normalization_mask(self) -> Observation | None:
-        # (Optional) Which obs dims to normalize when obs normalization is enabled:
-        # a boolean mask with the same structure as the obs (True = normalize,
-        # False = leave as is). None = normalize all dims
+        """Which obs dims to normalize when obs_normalization is enabled
+
+        Returns:
+            Observation | None: A boolean mask with the same structure as the
+                observation: True = normalized, False = unnormalized. If None,
+                this implies that we are not masking any dims (normalize all).
+        """
         return None
 
 
@@ -84,7 +158,9 @@ def _has_where(x: Any) -> bool:
 
 def step_with_autoreset(
     env: Environment, key: jax.Array, state: State, action: jax.Array, ctx=None
-) -> tuple[Observation, State, float, bool, bool, dict[str, Any], Observation]:
+) -> tuple[
+    Observation, State, jax.Array, jax.Array, jax.Array, dict[str, Any], Observation
+]:
     # Starts a new episode (via reset_from) whenever one ends. The returned obs is
     # then the first obs of the next episode, so the pre-reset obs is also returned
     # (last), for bootstrapping the value of truncated episodes
