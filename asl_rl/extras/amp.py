@@ -1,8 +1,6 @@
 """Adversarial motion priors (AMP): a learned style reward from motion data
 
-A discriminator learns to tell the policy's transitions apart from those in a
-motion dataset (the demos), and the policy is rewarded for fooling it. See
-Peng et al. 2021, https://arxiv.org/abs/2104.02180
+https://arxiv.org/abs/2104.02180
 """
 
 from collections.abc import Callable

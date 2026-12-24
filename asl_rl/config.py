@@ -1,3 +1,5 @@
+"""PPO config options"""
+
 from dataclasses import asdict, dataclass, fields
 from typing import Any, Literal
 

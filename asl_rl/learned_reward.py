@@ -1,4 +1,4 @@
-"""Interface for rewards that are learned during training (AMP, for instance)"""
+"""Interface for rewards learned during training (for instance, AMP)"""
 
 from typing import Any
 
@@ -9,9 +9,10 @@ from asl_rl.ppo import Transition
 
 
 class LearnedReward:
-    """A learned reward, added to the env's reward for the PPO update
+    """A learned reward, added to the env's reward
 
-    Rewards with nothing to train don't need this: compute them in the env instead
+    Note: this is an optional feature and most envs will not use this
+    (rewards can be directly computed in the env's step method)
     """
 
     def init(self, key: jax.Array, obs_template: Observation) -> Any:

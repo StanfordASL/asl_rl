@@ -1,3 +1,5 @@
+"""Environments"""
+
 from typing import Any, NamedTuple
 
 import jax
