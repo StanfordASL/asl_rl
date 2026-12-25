@@ -1,9 +1,12 @@
 import argparse
+import dataclasses
 from pathlib import Path
 
 from env import TrackingConfig, TrackingEnv
 
 from asl_rl import MLP, OnPolicyRunner, PPOConfig
+from asl_rl.extras.supermimic import SuperMimicConfig, SuperMimicRunner
+from asl_rl.extras.world_model import WorldModel
 from asl_rl.wandb_utils import Logger
 
 
@@ -16,9 +19,14 @@ def main():
     parser.add_argument("--num-gpus", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--log-dir", type=str, help="Default: logs/<motion>-tracking")
+    parser.add_argument(
+        "--supermimic", action="store_true", help="Train through a world model"
+    )
     args = parser.parse_args()
 
     motion_name = Path(args.motion_file).stem
+    if args.supermimic:
+        return train_supermimic(args, motion_name)
 
     ppo_cfg = PPOConfig(
         num_envs=args.num_envs,
@@ -76,6 +84,40 @@ def main():
     repo_dir = Path(__file__).parent.parent.parent
     log_dir = args.log_dir or repo_dir / "logs" / run_name
     runner = OnPolicyRunner(env, ppo_cfg, actor, critic, log_dir=log_dir, logger=logger)
+    if args.checkpoint:
+        runner.load(args.checkpoint)
+    runner.learn(args.iterations)
+    logger.finish()
+
+
+def train_supermimic(args, motion_name: str):
+    cfg = SuperMimicConfig(
+        num_envs=args.num_envs, seed=args.seed, num_devices=args.num_gpus
+    )
+    # Random pushes can't be predicted by the world model
+    env_cfg = TrackingConfig(motion_file=args.motion_file, push_velocity=(0.0,) * 6)
+    env = TrackingEnv(env_cfg, num_envs_per_device=cfg.num_envs_per_device)
+    actor = MLP(env.action_dim, (512, 256, 128), "elu", output_init_scale=0.01)
+    critic = MLP(1, (512, 256, 128), "elu", output_init_scale=1.0)
+    world_model = WorldModel(env.action_dim, env_cfg.ctrl_dt, env.n_substeps)
+
+    run_name = f"{motion_name}-supermimic"
+    logger = Logger(
+        project="asl-rl-tracking",
+        name=run_name,
+        config={
+            "supermimic": cfg,
+            "actor": actor.to_dict(),
+            "critic": critic.to_dict(),
+            "world_model": dataclasses.asdict(world_model),
+            "env": env.cfg,
+        },
+    )
+    repo_dir = Path(__file__).parent.parent.parent
+    log_dir = args.log_dir or repo_dir / "logs" / run_name
+    runner = SuperMimicRunner(
+        env, cfg, actor, critic, world_model, log_dir=log_dir, logger=logger
+    )
     if args.checkpoint:
         runner.load(args.checkpoint)
     runner.learn(args.iterations)

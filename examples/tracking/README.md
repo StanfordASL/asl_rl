@@ -43,3 +43,26 @@ You may also want to adjust the number of envs and GPUs you train with (if you h
 ```
 python examples/tracking/train.py --motion-file <YOUR_FRAX_DIRECTORY>/data/lafan1_frax/dance1_subject1.npz --num-envs <YOUR_NUM_ENVS> --num-gpus <YOUR_NUM_GPUS>
 ```
+
+## SuperMimic (model-based training)
+
+This example can also be trained with [SuperMimic](https://arxiv.org/abs/2610.28480), instead of PPO:
+
+```
+python examples/tracking/train.py --supermimic --motion-file <YOUR_FRAX_DIRECTORY>/data/lafan1_frax/dance1_subject1.npz --iterations 10000
+```
+
+SuperMimic fits a world model to the simulator's transitions as it trains, and trains the policy by backpropagating its return through short imagined rollouts of the world model (with a critic to bootstrap the value past the end of the rollout). Since the reward is a differentiable function of the predicted state, the policy gets an analytic gradient, rather than PPO's sampled one. On a single RTX 4090, with 4096 envs on `dance1_subject1`, it reaches PPO's 30-minute performance in about 5 minutes, and keeps improving from there:
+
+| (deterministic policy, 2048 envs, no pushes) | Fall rate (per episode) | Body position error | Body orientation error |
+|---|---|---|---|
+| PPO, 5000 iterations (33 min) | 12.1% | 4.7 cm | 0.19 rad |
+| SuperMimic, 3000 iterations (10 min) | 9.1% | 4.0 cm | 0.16 rad |
+| SuperMimic, 10000 iterations (30 min) | 2.8% | 3.2 cm | 0.14 rad |
+
+The algorithm lives in [`asl_rl/extras/supermimic.py`](../../asl_rl/extras/supermimic.py), with the world model in [`asl_rl/extras/world_model.py`](../../asl_rl/extras/world_model.py). The env only needs three extra (differentiable) methods: `model_snapshot` (what to keep of a state in the replay buffer), `model_observation` and `model_step` (the observation, reward and a smooth version of the termination, for a predicted state). Here, these reuse the same observation and reward code as `step`, on body poses from MuJoCo's own (JAX) forward kinematics of the predicted state, so the imagined task is the same as the simulated one.
+
+A few notes:
+- Random pushes are turned off with `--supermimic`, as the world model can't predict them. The policy is still fairly robust to them (a 3.8% fall rate with pushes after 10000 iterations, vs. 21% for PPO trained without pushes for 33 minutes)
+- The policy is deterministic (with a little action noise when collecting data), and the checkpointed policy is an exponential moving average of the trained one. Checkpoints load with `load_policy` as usual, so `play.py` works unchanged
+- See also the fast follow-ups to SuperMimic, [XMimic](https://github.com/nico-bohlinger/xmimic) and [MimicNow](https://github.com/wangyenjen/MimicNow), which this implementation borrows from

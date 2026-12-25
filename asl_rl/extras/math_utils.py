@@ -10,6 +10,11 @@ def normalize(x: jax.Array, eps: float = 1e-9) -> jax.Array:
     return x / jnp.clip(norm, min=eps)
 
 
+def safe_norm(x: jax.Array, eps: float = 1e-12) -> jax.Array:
+    """Norm along the last axis, with a finite gradient at zero"""
+    return jnp.sqrt(jnp.sum(jnp.square(x), axis=-1) + eps)
+
+
 def quat_conjugate(q: jax.Array) -> jax.Array:
     """Conjugate of a quaternion in (w, x, y, z)"""
     return jnp.concatenate([q[..., 0:1], -q[..., 1:]], axis=-1)
@@ -98,7 +103,7 @@ def axis_angle_from_quat(quat: jax.Array, eps: float = 1.0e-6) -> jax.Array:
     """Convert a (w, x, y, z) quaternion to an axis-angle (rotation vector)"""
     # Make the scalar part non-negative for the shortest rotation.
     quat = quat * (1.0 - 2.0 * (quat[..., 0:1] < 0.0))
-    mag = jnp.linalg.norm(quat[..., 1:], axis=-1)
+    mag = safe_norm(quat[..., 1:])
     half_angle = jnp.arctan2(mag, quat[..., 0])
     angle = 2.0 * half_angle
     sin_half_over_angle = jnp.where(
@@ -109,6 +114,15 @@ def axis_angle_from_quat(quat: jax.Array, eps: float = 1.0e-6) -> jax.Array:
     return quat[..., 1:4] / sin_half_over_angle[..., None]
 
 
+def quat_from_axis_angle(vec: jax.Array, eps: float = 1.0e-6) -> jax.Array:
+    """Convert an axis-angle (rotation vector) to a (w, x, y, z) quaternion"""
+    # eps keeps the gradient finite at zero rotation
+    angle = jnp.sqrt(jnp.sum(jnp.square(vec), axis=-1, keepdims=True) + eps**2)
+    return jnp.concatenate(
+        [jnp.cos(angle / 2), vec * jnp.sin(angle / 2) / angle], axis=-1
+    )
+
+
 def quat_box_minus(q1: jax.Array, q2: jax.Array) -> jax.Array:
     """Box-minus (q1 * q2^-1 in log space) returning a rotation vector"""
     quat_diff = quat_mul(q1, quat_conjugate(q2))
@@ -117,7 +131,7 @@ def quat_box_minus(q1: jax.Array, q2: jax.Array) -> jax.Array:
 
 def quat_error_magnitude(q1: jax.Array, q2: jax.Array) -> jax.Array:
     """Angular distance (radians) between two (w, x, y, z) quaternions"""
-    return jnp.linalg.norm(quat_box_minus(q1, q2), axis=-1)
+    return safe_norm(quat_box_minus(q1, q2))
 
 
 def subtract_frame_transforms(
