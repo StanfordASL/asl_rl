@@ -1,0 +1,118 @@
+"""Visualize a trained multi-motion tracking policy on one clip in MuJoCo (CPU)"""
+
+import os
+
+# Configure flags for fast cpu inference (see: frax)
+os.environ["XLA_FLAGS"] = "--xla_cpu_multi_thread_eigen=false"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["JAX_ENABLE_X64"] = "True"
+os.environ["JAX_PLATFORMS"] = "cpu"
+
+import argparse
+import time
+from pathlib import Path
+
+import g1_constants as g1
+import jax
+import jax.numpy as jnp
+import mujoco
+import mujoco.viewer
+import numpy as np
+from env import (
+    TrackingConfig,
+    actor_observation,
+    anchor_orientation_6d,
+    future_reference,
+    reference_state,
+)
+from motion import Motion
+
+from asl_rl import latest_checkpoint, load_policy
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--motion-file", type=str, required=True, help="Clip to play")
+    parser.add_argument("--checkpoint", type=str, help="Default: latest in log dir")
+    parser.add_argument("--log-dir", type=str, default="logs/40clips-supermimic")
+    parser.add_argument("--sim-dt", type=float, default=0.001)
+    args = parser.parse_args()
+
+    repo_dir = Path(__file__).parent.parent.parent
+    log_dir = repo_dir / args.log_dir
+    checkpoint_path = args.checkpoint or latest_checkpoint(log_dir)
+    policy = load_policy(checkpoint_path)
+    print(f"Loaded policy from {checkpoint_path}")
+
+    cfg = TrackingConfig(motion_files=(args.motion_file,), sim_dt=args.sim_dt)
+    m = mujoco.MjModel.from_xml_path(str(g1.SCENE_XML))
+    m.opt.timestep = cfg.sim_dt
+    d = mujoco.MjData(m)
+    n_substeps = round(cfg.ctrl_dt / cfg.sim_dt)
+
+    default_pose = m.keyframe("home").qpos[7:]
+    action_scale = np.array(g1.ACTION_SCALE)
+    anchor_id = m.body(g1.ANCHOR_BODY).id
+    gyro_adr = m.sensor(g1.GYRO_SENSOR).adr[0]
+    body_ids = np.array([m.body(n).id for n in g1.TRACKED_BODY_NAMES])
+    motion = Motion.load(args.motion_file, m, body_ids)
+    clip_end = jnp.full(motion.num_frames, motion.num_frames - 1)
+
+    @jax.jit
+    def act(frame, anchor_quat, gyro, joint_pos, joint_vel, last_action):
+        motion_frame = motion[frame]
+        anchor_ori = anchor_orientation_6d(motion_frame, anchor_quat)
+        obs = actor_observation(
+            motion_frame.joint_pos,
+            motion_frame.joint_vel,
+            anchor_ori,
+            gyro,
+            joint_pos,
+            joint_vel,
+            last_action,
+        )
+        future = future_reference(motion, clip_end, frame, cfg.future_frames)
+        obs = jnp.concatenate([obs, future])
+        obs = jnp.clip(jnp.nan_to_num(obs), -cfg.obs_clip, cfg.obs_clip)
+        return policy(obs.astype(jnp.float32))
+
+    lowers, uppers = m.jnt_range[1:].T
+
+    def reset():
+        qpos, qvel = reference_state(motion[0], cfg, lowers, uppers)
+        mujoco.mj_resetData(m, d)
+        d.qpos[:], d.qvel[:] = qpos, qvel
+        mujoco.mj_forward(m, d)
+
+    reset()
+    step, last_action = 0, np.zeros(m.nu)
+    with mujoco.viewer.launch_passive(m, d) as viewer:
+        while viewer.is_running():
+            step_start = time.time()
+            frame = min(step, motion.num_frames - 1)
+            action = np.asarray(
+                act(
+                    frame,
+                    d.xquat[anchor_id],
+                    d.sensordata[gyro_adr : gyro_adr + 3],
+                    d.qpos[7:] - default_pose,
+                    d.qvel[6:],
+                    last_action,
+                )
+            )
+            d.ctrl[:] = default_pose + action * action_scale
+            mujoco.mj_step(m, d, nstep=n_substeps)
+            viewer.sync()
+            step, last_action = step + 1, action
+
+            if step >= motion.num_frames - 1:
+                reset()
+                step, last_action = 0, np.zeros(m.nu)
+
+            elapsed = time.time() - step_start
+            if elapsed < cfg.ctrl_dt:
+                time.sleep(cfg.ctrl_dt - elapsed)
+
+
+if __name__ == "__main__":
+    main()

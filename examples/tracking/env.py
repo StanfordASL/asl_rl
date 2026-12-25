@@ -15,26 +15,18 @@ from flax import struct
 from motion import Motion
 from mujoco import mjx
 
-from asl_rl import ENV_AXIS, Observation
+from asl_rl import ENV_AXIS, Environment, Observation
 from asl_rl.extras import math_utils as mu
-from asl_rl.extras.supermimic import ModelBasedEnvironment, Snapshot
-from asl_rl.extras.world_model import FloatingBase
 
 
 @dataclass(frozen=True)
 class TrackingConfig:
-    motion_files: tuple[str, ...]
-    """One or more reference clips (frax .npz)"""
+    motion_file: str
 
     # Timing (200 Hz physics, 50 Hz control, 10 s episodes)
     ctrl_dt: float = 0.02
     sim_dt: float = 0.005
     episode_length: int = 500
-
-    # Upcoming reference frames in the observations (useful with many clips)
-    # TODO(teleop): a live reference has no future. Pad with the current frame, or
-    # track with a fixed lag
-    future_frames: int = 0
 
     # Actor observation noise (uniform half-widths)
     noise_anchor_ori: float = 0.05
@@ -63,9 +55,6 @@ class TrackingConfig:
     anchor_pos_threshold: float = 0.25  # z only
     anchor_ori_threshold: float = 0.8  # projected gravity z
     ee_body_pos_threshold: float = 0.25  # z only
-    # Smooth terminations for model-based training: sigmoid width, as a fraction of
-    # each threshold
-    termination_softness: float = 0.05
 
     # Reference state initialization noise, (x, y, z, roll, pitch, yaw)
     rsi_pose: tuple[float, ...] = (0.05, 0.05, 0.01, 0.1, 0.1, 0.2)
@@ -115,16 +104,7 @@ class TrackingState:
     sampler_failure_ema: jax.Array
 
 
-@struct.dataclass
-class ModelTask:
-    """What observations and rewards need, besides the physics (for model-based training)"""
-
-    frame: jax.Array
-    last_act: jax.Array
-    encoder_bias: jax.Array
-
-
-class TrackingEnv(ModelBasedEnvironment):
+class TrackingEnv(Environment):
     """Whole-body motion tracking for the Unitree G1"""
 
     def __init__(
@@ -147,9 +127,6 @@ class TrackingEnv(ModelBasedEnvironment):
             naconmax=nconmax * num_envs_per_device,
             njmax=njmax,
         )
-        # Differentiable (pure JAX) kinematics, for the world model's predictions
-        self.mjx_model_jax = mjx.put_model(model, impl="jax")
-        self.data_template_jax = mjx.make_data(model, impl="jax")
         self.n_substeps = round(cfg.ctrl_dt / cfg.sim_dt)
         self.nu = model.nu
 
@@ -166,9 +143,7 @@ class TrackingEnv(ModelBasedEnvironment):
         self.linvel_adr = int(model.sensor(g1.LOCAL_LINVEL_SENSOR).adr[0])
         self.gyro_adr = int(model.sensor(g1.GYRO_SENSOR).adr[0])
 
-        self.motion, self.clip_end = Motion.load_clips(
-            cfg.motion_files, model, self.body_ids
-        )
+        self.motion = Motion.load(cfg.motion_file, model, self.body_ids)
         self.sampler = AdaptiveSampler(
             num_frames=self.motion.num_frames,
             num_bins=self.motion.num_frames // round(1 / cfg.ctrl_dt) + 1,
@@ -184,9 +159,7 @@ class TrackingEnv(ModelBasedEnvironment):
         return self.nu
 
     def _frame(self, state: TrackingState) -> jax.Array:
-        return jnp.minimum(
-            state.start_frame + state.step, self.clip_end[state.start_frame]
-        )
+        return jnp.minimum(state.start_frame + state.step, self.motion.num_frames - 1)
 
     def _data_to_robot_motion(self, data: mjx.Data) -> Motion:
         # Extract the motion-relevant quantities from the current mjx-warp sim data
@@ -245,7 +218,7 @@ class TrackingEnv(ModelBasedEnvironment):
             dr_params=dr_params,
             sampler_failure_ema=failure_ema,
         )
-        return self._state_obs(state, obs_key), state
+        return self._get_obs(state, obs_key), state
 
     def step(self, key: jax.Array, state: TrackingState, action: jax.Array, ctx=None):
         push_key, obs_key = jax.random.split(key)
@@ -266,9 +239,7 @@ class TrackingEnv(ModelBasedEnvironment):
         robot_motion = self._data_to_robot_motion(data)
         reanchored_motion = reanchor(ref_motion, robot_motion)
 
-        errors = self._failure_errors(ref_motion, robot_motion, reanchored_motion)
-        reasons = {k: jnp.any(v > 1.0) for k, v in errors.items()}
-        reasons["nan"] = jnp.isnan(data.qpos).any() | jnp.isnan(data.qvel).any()
+        reasons = self._failures(data, ref_motion, robot_motion, reanchored_motion)
         terminated = jnp.any(jnp.stack(list(reasons.values())))
         terms = self._reward_terms(
             ref_motion, robot_motion, reanchored_motion, action, state.last_act
@@ -276,7 +247,7 @@ class TrackingEnv(ModelBasedEnvironment):
         reward = jnp.nan_to_num(sum(terms.values()) * self.cfg.ctrl_dt)
         reward = jnp.clip(reward, -self.cfg.reward_clip, self.cfg.reward_clip)
         truncated = (next_state.step >= self.cfg.episode_length) | (
-            frame >= self.clip_end[state.start_frame]
+            frame >= self.motion.num_frames - 1
         )
         next_state = next_state.replace(
             sampler_failure_ema=self.sampler.update(
@@ -296,7 +267,7 @@ class TrackingEnv(ModelBasedEnvironment):
             f"sampler/{k}": v
             for k, v in self.sampler.metrics(next_state.sampler_failure_ema).items()
         }
-        obs = self._state_obs(next_state, obs_key)
+        obs = self._get_obs(next_state, obs_key)
         return obs, next_state, reward, terminated, truncated, info
 
     def _sim_step(self, model, data, state: TrackingState, action) -> mjx.Data:
@@ -312,79 +283,9 @@ class TrackingEnv(ModelBasedEnvironment):
         data, _ = jax.lax.scan(substep, data, jnp.arange(self.n_substeps))
         return mjx.forward(model, data)  # refresh xpos, sensors, ... for the obs
 
-    # Model-based training (see asl_rl/extras/supermimic.py) #
-
-    def model_snapshot(self, state: TrackingState) -> Snapshot:
-        dr = state.dr_params
-        return Snapshot(
-            physics=FloatingBase(state.data.qpos, state.data.qvel),
-            # Everything else that the dynamics depend on
-            context=jnp.concatenate(
-                [
-                    dr.com_offset,
-                    dr.foot_friction[None],
-                    dr.encoder_bias,
-                    state.action_delay[None].astype(jnp.float32),
-                ]
-            ),
-            task=ModelTask(self._frame(state), state.last_act, dr.encoder_bias),
-        )
-
-    def model_observation(self, key: jax.Array, snapshot: Snapshot) -> Observation:
-        task = snapshot.task
-        data = self._kinematics(snapshot.physics)
-        return self._get_obs(data, task.frame, task.last_act, task.encoder_bias, key)
-
-    def model_step(
-        self, snapshot: Snapshot, action: jax.Array, physics: FloatingBase
-    ) -> tuple[Snapshot, jax.Array, jax.Array]:
-        # As in step, but on the predicted physics, and with smooth terminations
-        cfg, task = self.cfg, snapshot.task
-        frame = jnp.minimum(task.frame + 1, self.clip_end[task.frame])
-        ref_motion = self.motion[frame]
-        robot_motion = self._data_to_robot_motion(self._kinematics(physics))
-        reanchored_motion = reanchor(ref_motion, robot_motion)
-        terms = self._reward_terms(
-            ref_motion, robot_motion, reanchored_motion, action, task.last_act
-        )
-        reward = jnp.clip(
-            sum(terms.values()) * cfg.ctrl_dt, -cfg.reward_clip, cfg.reward_clip
-        )
-        errors = self._failure_errors(ref_motion, robot_motion, reanchored_motion)
-        errors = jnp.concatenate([jnp.atleast_1d(e) for e in errors.values()])
-        survival = jnp.prod(jax.nn.sigmoid((1.0 - errors) / cfg.termination_softness))
-        next_snapshot = snapshot._replace(
-            physics=physics, task=task.replace(frame=frame, last_act=action)
-        )
-        return next_snapshot, reward, 1.0 - survival
-
-    def _kinematics(self, physics: FloatingBase) -> mjx.Data:
-        # Body poses, velocities, and sensors of a (predicted) state, differentiably
-        model, data = self.mjx_model_jax, self.data_template_jax
-        data = data.replace(qpos=physics.qpos, qvel=physics.qvel)
-        for fn in (mjx.kinematics, mjx.com_pos, mjx.com_vel, mjx.sensor_pos):
-            data = fn(model, data)
-        return mjx.sensor_vel(model, data)
-
-    def _state_obs(self, state: TrackingState, key: jax.Array) -> Observation:
-        return self._get_obs(
-            state.data,
-            self._frame(state),
-            state.last_act,
-            state.dr_params.encoder_bias,
-            key,
-        )
-
-    def _get_obs(
-        self,
-        data: mjx.Data,
-        frame: jax.Array,
-        last_act: jax.Array,
-        encoder_bias: jax.Array,
-        key: jax.Array,
-    ) -> Observation:
-        cfg = self.cfg
-        ref_motion = self.motion[frame]
+    def _get_obs(self, state: TrackingState, key: jax.Array) -> Observation:
+        cfg, data = self.cfg, state.data
+        ref_motion = self.motion[self._frame(state)]
         robot_motion = self._data_to_robot_motion(data)
         anchor = g1.ANCHOR_IDX
         anchor_pos, anchor_quat = (
@@ -410,15 +311,12 @@ class TrackingEnv(ModelBasedEnvironment):
             noisy(ang_vel, cfg.noise_base_ang_vel, keys[1]),
             # The actor reads biased encoders; the critic the true joint positions
             noisy(
-                joint_pos_rel + encoder_bias,
+                joint_pos_rel + state.dr_params.encoder_bias,
                 cfg.noise_joint_pos,
                 keys[2],
             ),
             noisy(joint_vel, cfg.noise_joint_vel, keys[3]),
-            last_act,
-        )
-        future = future_reference(
-            self.motion, self.clip_end, frame, self.cfg.future_frames
+            state.last_act,
         )
 
         # Privileged critic
@@ -446,11 +344,9 @@ class TrackingEnv(ModelBasedEnvironment):
                 ang_vel,
                 joint_pos_rel,
                 joint_vel,
-                last_act,
+                state.last_act,
             ]
         )
-        actor = jnp.concatenate([actor, future])
-        critic = jnp.concatenate([critic, future])
 
         def clean(x):
             return jnp.clip(jnp.nan_to_num(x), -cfg.obs_clip, cfg.obs_clip).astype(
@@ -511,29 +407,32 @@ class TrackingEnv(ModelBasedEnvironment):
             "joint_limit": cfg.w_joint_limit * joint_limit,
         }
 
-    def _failure_errors(
+    def _failures(
         self,
+        data: mjx.Data,
         ref_motion: Motion,
         robot_motion: Motion,
         reanchored_motion: Motion,
     ) -> dict[str, jax.Array]:
-        # Tracking errors relative to their termination thresholds (> 1 = failure)
         cfg, anchor, ee = self.cfg, g1.ANCHOR_IDX, np.array(g1.EE_IDX)
         gravity = jnp.array([0.0, 0.0, -1.0])
         ori_error = (
             mu.quat_apply_inverse(ref_motion.body_quat_w[anchor], gravity)[2]
             - mu.quat_apply_inverse(robot_motion.body_quat_w[anchor], gravity)[2]
         )
-        anchor_z_error = (
-            ref_motion.body_pos_w[anchor, 2] - robot_motion.body_pos_w[anchor, 2]
-        )
-        ee_z_error = (
-            reanchored_motion.body_pos_w[ee, 2] - robot_motion.body_pos_w[ee, 2]
-        )
         return {
-            "bad_anchor_pos": jnp.abs(anchor_z_error) / cfg.anchor_pos_threshold,
-            "bad_anchor_ori": jnp.abs(ori_error) / cfg.anchor_ori_threshold,
-            "bad_ee_pos": jnp.abs(ee_z_error) / cfg.ee_body_pos_threshold,
+            "bad_anchor_pos": jnp.abs(
+                ref_motion.body_pos_w[anchor, 2] - robot_motion.body_pos_w[anchor, 2]
+            )
+            > cfg.anchor_pos_threshold,
+            "bad_anchor_ori": jnp.abs(ori_error) > cfg.anchor_ori_threshold,
+            "bad_ee_pos": jnp.any(
+                jnp.abs(
+                    reanchored_motion.body_pos_w[ee, 2] - robot_motion.body_pos_w[ee, 2]
+                )
+                > cfg.ee_body_pos_threshold
+            ),
+            "nan": jnp.isnan(data.qpos).any() | jnp.isnan(data.qvel).any(),
         }
 
     def _metrics(
@@ -605,25 +504,6 @@ def actor_observation(
             last_action,
         ]
     )
-
-
-def future_reference(
-    motion: Motion, clip_end: jax.Array, frame: jax.Array, num: int
-) -> jax.Array:
-    """The next ``num`` reference frames (held at the end of the clip): anchor pose
-    relative to the current reference anchor's heading, and joint positions"""
-    if num == 0:
-        return jnp.zeros(0)
-    anchor = g1.ANCHOR_IDX
-    frames = jnp.minimum(frame + jnp.arange(1, num + 1), clip_end[frame])
-    ref, future = motion[frame], motion[frames]
-    heading = jnp.broadcast_to(mu.yaw_quat(ref.body_quat_w[anchor]), (num, 4))
-    pos = mu.quat_apply_inverse(
-        heading, future.body_pos_w[:, anchor] - ref.body_pos_w[anchor]
-    )
-    quat = mu.quat_mul(mu.quat_inv(heading), future.body_quat_w[:, anchor])
-    ori = mu.matrix_from_quat(quat)[..., :2].reshape(num, -1)
-    return jnp.concatenate([pos, ori, future.joint_pos], axis=-1).reshape(-1)
 
 
 def anchor_orientation_6d(
