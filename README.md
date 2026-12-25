@@ -32,11 +32,12 @@ The `[all]` flag on installation, by default, installs all backends, cuda13-comp
 
 ## Examples
 
-`asl-rl` comes bundled with three examples:
+`asl-rl` comes bundled with four examples:
 
 - (Continuous) cartpole, based on the [cartpole example from `mjlab`](https://github.com/mujocolab/mjlab/tree/8bb2bc9e187797689ec82c78c35019afd2fd0376/src/mjlab/tasks/cartpole). 
 - Humanoid whole-body tracking (BeyondMimic), also based on the [tracking example from `mjlab`](https://github.com/mujocolab/mjlab/tree/a982b2105607524dd5f3567e12ae6cbc325113de/src/mjlab/tasks/tracking)
 - Humanoid locomotion, somewhat based on the [velocity example from `mjlab`](https://github.com/mujocolab/mjlab/tree/a982b2105607524dd5f3567e12ae6cbc325113de/src/mjlab/tasks/velocity) but with some extensions
+- Humanoid multi-motion tracking, trained with [SuperMimic](https://arxiv.org/abs/2610.28480) (model-based RL) rather than PPO
 
 ### Cartpole
 
@@ -55,6 +56,12 @@ Check out [examples/tracking/README.md](examples/tracking/README.md) for more in
 This example shows how to use `asl-rl` with more advanced methods than just vanila PPO: for instance, [AMP](https://arxiv.org/abs/2104.02180).
 
 Check out [examples/locomotion/README.md](examples/locomotion/README.md) for more info!
+
+### Humanoid Multi-Motion Tracking
+
+This example trains one policy to track many motions, and shows how to use `asl-rl` beyond on-policy RL: [SuperMimic](https://arxiv.org/abs/2610.28480) learns a world model of the simulator, and trains the policy by backpropagating through imagined rollouts.
+
+Check out [examples/multi_motion_tracking/README.md](examples/multi_motion_tracking/README.md) for more info!
 
 
 ## Speed

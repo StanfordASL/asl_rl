@@ -1,0 +1,179 @@
+"""Reference motion loading/processing
+
+We assume that a motion is stored in the frax.ik .npz format, with:
+- q: (T, 7 + nj) floating-base qpos, with quaternion in wxyz order
+- fps: the frame rate of q
+- joint_names: (nj,) the joint order of q[:, 7:]
+
+On load, q is reordered to the model's joint order and resampled to 50 Hz, and
+the BeyondMimic reference terms are derived from it:
+- joint_pos: q[:, 7:]
+- joint_vel: finite differences of joint_pos
+and for each tracked body, from MuJoCo forward kinematics,
+- body_pos_w
+- body_quat_w
+- body_lin_vel_w
+- body_ang_vel_w
+"""
+
+from collections.abc import Sequence
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import mujoco
+import numpy as np
+from flax import struct
+
+FPS = 50.0
+
+
+@struct.dataclass
+class Motion:
+    """Joint and tracked-body kinematics
+
+    Either a reference trajectory (leading time axis), or a single instant, such
+    as motion[frame] or the robot's current state
+    """
+
+    joint_pos: jax.Array
+    joint_vel: jax.Array
+    body_pos_w: jax.Array
+    body_quat_w: jax.Array
+    body_lin_vel_w: jax.Array
+    body_ang_vel_w: jax.Array
+
+    @classmethod
+    def load(
+        cls, motion_file: str | Path, model: mujoco.MjModel, body_ids: Sequence[int]
+    ) -> "Motion":
+        """Load a frax.ik motion, keeping the bodies with these MuJoCo body ids"""
+        with np.load(motion_file) as f:
+            q = np.asarray(f["q"], dtype=np.float64)
+            fps = float(f["fps"])
+            names = [str(n) for n in f["joint_names"]]
+        joints = [model.joint(i).name for i in range(1, model.njnt)]
+        q = np.concatenate([q[:, :7], q[:, [7 + names.index(n) for n in joints]]], 1)
+        arrays = reference_terms(model, resample(q, fps), np.asarray(body_ids))
+        return cls(**{k: jnp.asarray(v, dtype=jnp.float32) for k, v in arrays.items()})
+
+    @classmethod
+    def load_clips(
+        cls,
+        motion_files: Sequence[str | Path],
+        model: mujoco.MjModel,
+        body_ids: Sequence[int],
+    ) -> tuple["Motion", jax.Array]:
+        """Load several motions, concatenated in time, and the last frame of the clip
+        that each frame belongs to"""
+        clips = [cls.load(f, model, body_ids) for f in motion_files]
+        motion = jax.tree.map(lambda *x: jnp.concatenate(x), *clips)
+        lengths = [clip.num_frames for clip in clips]
+        clip_end = np.repeat(np.cumsum(lengths) - 1, lengths)
+        return motion, jnp.asarray(clip_end, dtype=jnp.int32)
+
+    @property
+    def num_frames(self) -> int:
+        """Trajectory length"""
+        self._assert_is_trajectory()
+        return self.joint_pos.shape[0]
+
+    def __getitem__(self, frame) -> "Motion":
+        self._assert_is_trajectory()
+        return jax.tree.map(lambda x: x[frame], self)
+
+    def _assert_is_trajectory(self):
+        assert self.joint_pos.ndim == 2, "Expected the trajectory to have a time axis"
+
+
+def reference_terms(
+    model: mujoco.MjModel, q: np.ndarray, body_ids: np.ndarray
+) -> dict[str, np.ndarray]:
+    """Tracking terms for a qpos trajectory at FPS, for these bodies"""
+    dt = 1.0 / FPS
+    ang_vel_w = _angular_velocity_w(q[:, 3:7], dt)
+    qvel = np.concatenate(
+        [
+            np.gradient(q[:, :3], dt, axis=0),
+            _rotate_inverse(q[:, 3:7], ang_vel_w),  # free-joint ang vel is local
+            np.gradient(q[:, 7:], dt, axis=0),
+        ],
+        axis=1,
+    )
+    data = mujoco.MjData(model)
+    root = model.body_rootid[body_ids]
+    pos, quat, lin_vel, ang_vel = [], [], [], []
+    for qpos, v in zip(q, qvel):
+        data.qpos[:], data.qvel[:] = qpos, v
+        mujoco.mj_kinematics(model, data)
+        mujoco.mj_comPos(model, data)
+        mujoco.mj_comVel(model, data)
+        # cvel is [angular, linear] about the subtree COM; shift to body origin
+        cvel = data.cvel[body_ids]
+        offset = data.subtree_com[root] - data.xpos[body_ids]
+        pos.append(data.xpos[body_ids].copy())
+        quat.append(data.xquat[body_ids].copy())
+        lin_vel.append(cvel[:, 3:] - np.cross(cvel[:, :3], offset))
+        ang_vel.append(cvel[:, :3].copy())
+    return {
+        "joint_pos": q[:, 7:],
+        "joint_vel": qvel[:, 6:],
+        "body_pos_w": np.asarray(pos),
+        "body_quat_w": np.asarray(quat),
+        "body_lin_vel_w": np.asarray(lin_vel),
+        "body_ang_vel_w": np.asarray(ang_vel),
+    }
+
+
+def resample(q: np.ndarray, fps: float) -> np.ndarray:
+    """Resample a qpos trajectory from fps to FPS (lerp, and slerp for the quat)"""
+    times = np.arange(0.0, (len(q) - 1) / fps + 1e-9, 1.0 / FPS)
+    src = times * fps
+    i0 = np.minimum(np.floor(src).astype(int), len(q) - 2)
+    t = (src - i0)[:, None]
+    out = (1.0 - t) * q[i0] + t * q[i0 + 1]
+    out[:, 3:7] = _slerp(q[i0, 3:7], q[i0 + 1, 3:7], t)
+    return out
+
+
+def _slerp(q0: np.ndarray, q1: np.ndarray, t: np.ndarray) -> np.ndarray:
+    dot = np.sum(q0 * q1, axis=-1, keepdims=True)
+    q1 = np.where(dot < 0.0, -q1, q1)
+    dot = np.clip(np.abs(dot), -1.0, 1.0)
+    theta = np.arccos(dot)
+    sin = np.sin(theta)
+    small = sin < 1e-6
+    w0 = np.where(small, 1.0 - t, np.sin((1.0 - t) * theta) / np.where(small, 1.0, sin))
+    w1 = np.where(small, t, np.sin(t * theta) / np.where(small, 1.0, sin))
+    q = w0 * q0 + w1 * q1
+    return q / np.linalg.norm(q, axis=-1, keepdims=True)
+
+
+def _quat_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    w1, x1, y1, z1 = np.moveaxis(a, -1, 0)
+    w2, x2, y2, z2 = np.moveaxis(b, -1, 0)
+    return np.stack(
+        [
+            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        ],
+        axis=-1,
+    )
+
+
+def _rotate_inverse(quat: np.ndarray, vec: np.ndarray) -> np.ndarray:
+    xyz = quat[..., 1:]
+    t = 2.0 * np.cross(xyz, vec)
+    return vec - quat[..., :1] * t + np.cross(xyz, t)
+
+
+def _angular_velocity_w(quat: np.ndarray, dt: float) -> np.ndarray:
+    """World angular velocity from central differences of a quat trajectory"""
+    rel = _quat_mul(quat[2:], quat[:-2] * np.array([1.0, -1.0, -1.0, -1.0]))
+    rel *= np.where(rel[:, :1] < 0.0, -1.0, 1.0)
+    sin_half = np.linalg.norm(rel[:, 1:], axis=-1, keepdims=True)
+    angle = 2.0 * np.arctan2(sin_half, rel[:, :1])
+    omega = rel[:, 1:] / np.maximum(sin_half, 1e-12) * angle / (2.0 * dt)
+    return np.concatenate([omega[:1], omega, omega[-1:]])
