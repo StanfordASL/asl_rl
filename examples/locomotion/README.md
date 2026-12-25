@@ -1,11 +1,6 @@
-# Humanoid velocity-tracking locomotion
+# Humanoid locomotion (velocity tracking)
 
-This example trains the Unitree G1 to walk on flat or rough ground, following body-frame velocity commands (forward, sideways, and turning), as from a joystick. It is based on the velocity task in [MJLab](https://github.com/mujocolab/mjlab/tree/a982b2105607524dd5f3567e12ae6cbc325113de/src/mjlab/tasks/velocity), with a few changes for a more natural gait and for hardware deployment:
-
-- Foot air time and flat-foot (sole tilt) rewards, for longer, flat-footed steps
-- Wider turning commands (up to ±1 rad/s), including some turn-in-place commands, plus a narrow yaw-rate tracking reward so that slow turns in place are not ignored
-- The actor does not observe the base linear velocity, which is not reliably measured on hardware (the critic still does)
-- Left-right symmetry is enforced with a mirror loss
+This example trains a Unitree G1 to walk on flat or bumpy terrain, following a body-frame "joystick" velocity command (forward, sideways, and rotation). This is roughly based on the velocity task in [MJLab](https://github.com/mujocolab/mjlab/tree/a982b2105607524dd5f3567e12ae6cbc325113de/src/mjlab/tasks/velocity), with a few changes for a more natural/precise/symmetric gait and better sim-to-real deployment.
 
 ## Training
 
@@ -13,15 +8,15 @@ This example trains the Unitree G1 to walk on flat or rough ground, following bo
 python examples/locomotion/train.py
 ```
 
-As with the tracking example, you may want to adjust the number of envs and GPUs, e.g. `--num-envs 16384 --num-gpus 4`. On a single RTX 4090 with 4096 envs, this runs at ~290k steps/second. The robot walks reliably within a few minutes of training, and the default 20k iterations takes about 70 minutes.
+As with the tracking example, you may want to adjust the number of envs and GPUs, e.g. `--num-envs 16384 --num-gpus 4`. Though, this policy trained just fine on a single 4090 GPU at around 290k steps/second, taking about 70 minutes total for 20k iterations
 
-### Rough terrain
+### Bumpy terrain
 
 ```
 python examples/locomotion/train.py --terrain --log-dir logs/locomotion_terrain
 ```
 
-This adds a heightfield of smoothed random bumps (see [terrain.py](terrain.py)), which grow from flat ground on one side to 20 cm on the other, so that the policy can first learn on easy ground. The policy is still blind: it does not observe the terrain. Training runs at ~165k steps/second, so the default 20k iterations takes about 2 hours. Play back with `play.py --terrain --log-dir logs/locomotion_terrain`.
+This adds a heightfield of smoothed random bumps, with a slight ramp in bump height across the terrain for a range of sampled difficulties during training. This policy trains at about 165k steps/second on a 4090, taking about 2 hours total for 20k iterations.
 
 ### Motion prior (AMP)
 
@@ -29,13 +24,8 @@ This adds a heightfield of smoothed random bumps (see [terrain.py](terrain.py)),
 python examples/locomotion/train.py --amp --motion-dir <RETARGETED_BONES_SEED_DIRECTORY> --metadata <BONES_SEED_DIRECTORY>/metadata/seed_metadata_v004.csv --log-dir logs/locomotion_amp
 ```
 
-This adds an [adversarial motion prior](https://arxiv.org/abs/2104.02180): a discriminator learns to tell the policy's transitions apart from human motion, and the policy gets a style reward for fooling it. The style reward replaces some of the hand-designed gait rewards (see `AMPLocomotionConfig` in [env.py](env.py)).
+For a more natural gait, consider trying out an [adversarial motion prior](https://arxiv.org/abs/2104.02180). For this, you'll first need some retargeted locomotion reference data for the G1, which can be computed efficiently with [frax](https://github.com/StanfordASL/frax). BONES-SEED if a good source for the original (human) mocap reference data, and you can follow the [frax.ik guide](https://github.com/StanfordASL/frax/blob/main/docs/ik.md) for more details on how to download and retarget this data. 
 
-The demos are about 45 minutes of standing, turning, walking, and jogging clips from [BONES-SEED](https://huggingface.co/datasets/bones-studio/seed), retargeted to the G1 with [frax](https://github.com/StanfordASL/frax). The dataset requires agreeing to its license on Hugging Face: see the frax IK docs for how to download and retarget it. See [demos.py](demos.py) for how the clips are chosen.
-
-The main thing to tune is `reward_scale` in `AMPConfig`. If it is too low, the policy trades style away once it tracks the commands (`amp/style_reward` climbs early, then slides toward 0). If it is too high, the policy stands still for commands that the demos rarely cover, such as slow or sideways walking.
-
-To use AMP in your own env, write a function that maps `(obs, next_obs)` to the discriminator's features, and pass an `AMP` from `asl_rl.extras.amp` (config, discriminator, demos, and this function) to the `OnPolicyRunner` as its `learned_reward`. The demos are an array of the same features, with one row per transition.
 
 ## Playback
 
@@ -43,12 +33,6 @@ To use AMP in your own env, write a function that maps `(obs, next_obs)` to the 
 python examples/locomotion/play.py
 ```
 
-This loads the latest checkpoint and runs the policy in MuJoCo on CPU. Drive the robot with the keyboard:
+This will load the latest checkpoint and play the policy in MuJoCo (CPU), with interactive keyboard control. 
 
-| Key | Command |
-| --- | --- |
-| Up / Down | Forward / backward velocity |
-| Home / End | Left / right velocity |
-| Left / Right | Turn left / right |
-| Space | Stop |
-| Backspace | Reset |
+You can also add the optional `--terrain` arg to evaluate the policy on our bumpy terrain, or use `--checkpoint` to specify a specific trained policy to use.
