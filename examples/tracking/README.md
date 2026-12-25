@@ -66,3 +66,25 @@ A few notes:
 - Random pushes are turned off with `--supermimic`, as the world model can't predict them. The policy is still fairly robust to them (a 3.8% fall rate with pushes after 10000 iterations, vs. 21% for PPO trained without pushes for 33 minutes)
 - The policy is deterministic (with a little action noise when collecting data), and the checkpointed policy is an exponential moving average of the trained one. Checkpoints load with `load_policy` as usual, so `play.py` works unchanged
 - See also the fast follow-ups to SuperMimic, [XMimic](https://github.com/nico-bohlinger/xmimic) and [MimicNow](https://github.com/wangyenjen/MimicNow), which this implementation borrows from
+
+### Many clips
+
+`--motion-file` also takes several clips, which are trained on together. [`lafan1_40_clips.txt`](lafan1_40_clips.txt) lists the 40 LAFAN1 clips (about 2.5 hours of motion) used as a benchmark by XMimic. With many clips, the policy also needs to see where the motion is going, so we add upcoming reference frames to the observations (and the actor is made wider):
+
+```
+python examples/tracking/train.py --supermimic --future-frames 10 --iterations 30000 \
+    --motion-file $(sed "s|.*|<YOUR_FRAX_DIRECTORY>/data/lafan1_frax/&.npz|" examples/tracking/lafan1_40_clips.txt)
+```
+
+To evaluate, we play each clip in full from its first frame (4 times each, as the simulator isn't bit-deterministic), and count a clip as failed if any training termination triggers. On a single RTX 4090 (about 35 minutes per 10000 iterations):
+
+| (deterministic policy, nominal sim) | Failed clips (of 40) | Body position error |
+|---|---|---|
+| 10000 iterations | 7.5 | 3.9 cm |
+| 20000 iterations | 2.0 | 3.6 cm |
+| 30000 iterations | 2.25 | 3.4 cm |
+| 30000 iterations, second seed | 5.0 | 3.4 cm |
+
+Across seeds, the hardest clips are `jumps1_subject2` and `sprint1_subject4`. With the training domain randomization, observation noise and pushes all turned on, 9-13 clips fail; most of this comes from the domain randomization (low foot friction and action delay).
+
+To watch one clip, pass the same `--future-frames` to `play.py`, along with `--log-dir logs/40clips-supermimic`.

@@ -57,6 +57,21 @@ class Motion:
         arrays = reference_terms(model, resample(q, fps), np.asarray(body_ids))
         return cls(**{k: jnp.asarray(v, dtype=jnp.float32) for k, v in arrays.items()})
 
+    @classmethod
+    def load_clips(
+        cls,
+        motion_files: Sequence[str | Path],
+        model: mujoco.MjModel,
+        body_ids: Sequence[int],
+    ) -> tuple["Motion", jax.Array]:
+        """Load several motions, concatenated in time, and the last frame of the clip
+        that each frame belongs to"""
+        clips = [cls.load(f, model, body_ids) for f in motion_files]
+        motion = jax.tree.map(lambda *x: jnp.concatenate(x), *clips)
+        lengths = [clip.num_frames for clip in clips]
+        clip_end = np.repeat(np.cumsum(lengths) - 1, lengths)
+        return motion, jnp.asarray(clip_end, dtype=jnp.int32)
+
     @property
     def num_frames(self) -> int:
         """Trajectory length"""

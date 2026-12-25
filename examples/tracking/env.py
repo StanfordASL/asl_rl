@@ -23,12 +23,18 @@ from asl_rl.extras.world_model import FloatingBase
 
 @dataclass(frozen=True)
 class TrackingConfig:
-    motion_file: str
+    motion_files: tuple[str, ...]
+    """One or more reference clips (frax .npz)"""
 
     # Timing (200 Hz physics, 50 Hz control, 10 s episodes)
     ctrl_dt: float = 0.02
     sim_dt: float = 0.005
     episode_length: int = 500
+
+    # Upcoming reference frames in the observations (useful with many clips)
+    # TODO(teleop): a live reference has no future. Pad with the current frame, or
+    # track with a fixed lag
+    future_frames: int = 0
 
     # Actor observation noise (uniform half-widths)
     noise_anchor_ori: float = 0.05
@@ -160,7 +166,9 @@ class TrackingEnv(ModelBasedEnvironment):
         self.linvel_adr = int(model.sensor(g1.LOCAL_LINVEL_SENSOR).adr[0])
         self.gyro_adr = int(model.sensor(g1.GYRO_SENSOR).adr[0])
 
-        self.motion = Motion.load(cfg.motion_file, model, self.body_ids)
+        self.motion, self.clip_end = Motion.load_clips(
+            cfg.motion_files, model, self.body_ids
+        )
         self.sampler = AdaptiveSampler(
             num_frames=self.motion.num_frames,
             num_bins=self.motion.num_frames // round(1 / cfg.ctrl_dt) + 1,
@@ -176,7 +184,9 @@ class TrackingEnv(ModelBasedEnvironment):
         return self.nu
 
     def _frame(self, state: TrackingState) -> jax.Array:
-        return jnp.minimum(state.start_frame + state.step, self.motion.num_frames - 1)
+        return jnp.minimum(
+            state.start_frame + state.step, self.clip_end[state.start_frame]
+        )
 
     def _data_to_robot_motion(self, data: mjx.Data) -> Motion:
         # Extract the motion-relevant quantities from the current mjx-warp sim data
@@ -266,7 +276,7 @@ class TrackingEnv(ModelBasedEnvironment):
         reward = jnp.nan_to_num(sum(terms.values()) * self.cfg.ctrl_dt)
         reward = jnp.clip(reward, -self.cfg.reward_clip, self.cfg.reward_clip)
         truncated = (next_state.step >= self.cfg.episode_length) | (
-            frame >= self.motion.num_frames - 1
+            frame >= self.clip_end[state.start_frame]
         )
         next_state = next_state.replace(
             sampler_failure_ema=self.sampler.update(
@@ -330,7 +340,7 @@ class TrackingEnv(ModelBasedEnvironment):
     ) -> tuple[Snapshot, jax.Array, jax.Array]:
         # As in step, but on the predicted physics, and with smooth terminations
         cfg, task = self.cfg, snapshot.task
-        frame = jnp.minimum(task.frame + 1, self.motion.num_frames - 1)
+        frame = jnp.minimum(task.frame + 1, self.clip_end[task.frame])
         ref_motion = self.motion[frame]
         robot_motion = self._data_to_robot_motion(self._kinematics(physics))
         reanchored_motion = reanchor(ref_motion, robot_motion)
@@ -407,6 +417,9 @@ class TrackingEnv(ModelBasedEnvironment):
             noisy(joint_vel, cfg.noise_joint_vel, keys[3]),
             last_act,
         )
+        future = future_reference(
+            self.motion, self.clip_end, frame, self.cfg.future_frames
+        )
 
         # Privileged critic
         anchor_pos_b, _ = mu.subtract_frame_transforms(
@@ -436,6 +449,8 @@ class TrackingEnv(ModelBasedEnvironment):
                 last_act,
             ]
         )
+        actor = jnp.concatenate([actor, future])
+        critic = jnp.concatenate([critic, future])
 
         def clean(x):
             return jnp.clip(jnp.nan_to_num(x), -cfg.obs_clip, cfg.obs_clip).astype(
@@ -590,6 +605,25 @@ def actor_observation(
             last_action,
         ]
     )
+
+
+def future_reference(
+    motion: Motion, clip_end: jax.Array, frame: jax.Array, num: int
+) -> jax.Array:
+    """The next ``num`` reference frames (held at the end of the clip): anchor pose
+    relative to the current reference anchor's heading, and joint positions"""
+    if num == 0:
+        return jnp.zeros(0)
+    anchor = g1.ANCHOR_IDX
+    frames = jnp.minimum(frame + jnp.arange(1, num + 1), clip_end[frame])
+    ref, future = motion[frame], motion[frames]
+    heading = jnp.broadcast_to(mu.yaw_quat(ref.body_quat_w[anchor]), (num, 4))
+    pos = mu.quat_apply_inverse(
+        heading, future.body_pos_w[:, anchor] - ref.body_pos_w[anchor]
+    )
+    quat = mu.quat_mul(mu.quat_inv(heading), future.body_quat_w[:, anchor])
+    ori = mu.matrix_from_quat(quat)[..., :2].reshape(num, -1)
+    return jnp.concatenate([pos, ori, future.joint_pos], axis=-1).reshape(-1)
 
 
 def anchor_orientation_6d(

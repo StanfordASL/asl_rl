@@ -12,7 +12,13 @@ from asl_rl.wandb_utils import Logger
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--motion-file", type=str, required=True)
+    parser.add_argument("--motion-file", type=str, nargs="+", required=True)
+    parser.add_argument(
+        "--future-frames",
+        type=int,
+        default=0,
+        help="Upcoming reference frames to observe",
+    )
     parser.add_argument("--checkpoint", type=str, help="Resume from this checkpoint")
     parser.add_argument("--iterations", type=int, default=30000)
     parser.add_argument("--num-envs", type=int, default=4096, help="Total, all GPUs")
@@ -24,7 +30,8 @@ def main():
     )
     args = parser.parse_args()
 
-    motion_name = Path(args.motion_file).stem
+    files = args.motion_file
+    motion_name = Path(files[0]).stem if len(files) == 1 else f"{len(files)}clips"
     if args.supermimic:
         return train_supermimic(args, motion_name)
 
@@ -49,7 +56,9 @@ def main():
         num_devices=args.num_gpus,
     )
 
-    env_cfg = TrackingConfig(motion_file=args.motion_file)
+    env_cfg = TrackingConfig(
+        motion_files=tuple(args.motion_file), future_frames=args.future_frames
+    )
     env = TrackingEnv(
         env_cfg, num_envs_per_device=ppo_cfg.num_envs // ppo_cfg.num_devices
     )
@@ -95,9 +104,15 @@ def train_supermimic(args, motion_name: str):
         num_envs=args.num_envs, seed=args.seed, num_devices=args.num_gpus
     )
     # Random pushes can't be predicted by the world model
-    env_cfg = TrackingConfig(motion_file=args.motion_file, push_velocity=(0.0,) * 6)
+    env_cfg = TrackingConfig(
+        motion_files=tuple(args.motion_file),
+        future_frames=args.future_frames,
+        push_velocity=(0.0,) * 6,
+    )
     env = TrackingEnv(env_cfg, num_envs_per_device=cfg.num_envs_per_device)
-    actor = MLP(env.action_dim, (512, 256, 128), "elu", output_init_scale=0.01)
+    # A wider actor for many clips
+    hidden = (512, 256, 128) if len(args.motion_file) == 1 else (1024, 512, 256)
+    actor = MLP(env.action_dim, hidden, "elu", output_init_scale=0.01)
     critic = MLP(1, (512, 256, 128), "elu", output_init_scale=1.0)
     world_model = WorldModel(env.action_dim, env_cfg.ctrl_dt, env.n_substeps)
 

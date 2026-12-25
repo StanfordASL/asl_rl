@@ -22,6 +22,7 @@ from env import (
     TrackingConfig,
     actor_observation,
     anchor_orientation_6d,
+    future_reference,
     reference_state,
 )
 from motion import Motion
@@ -35,6 +36,9 @@ def main():
     parser.add_argument("--checkpoint", type=str, help="Default: latest in log dir")
     parser.add_argument("--log-dir", type=str, help="Default: logs/<motion>-tracking")
     parser.add_argument("--sim-dt", type=float, default=0.001)
+    parser.add_argument(
+        "--future-frames", type=int, default=0, help="As the policy was trained with"
+    )
     args = parser.parse_args()
 
     repo_dir = Path(__file__).parent.parent.parent
@@ -45,7 +49,7 @@ def main():
     policy = load_policy(checkpoint_path)
     print(f"Loaded policy from {checkpoint_path}")
 
-    cfg = TrackingConfig(motion_file=args.motion_file, sim_dt=args.sim_dt)
+    cfg = TrackingConfig(motion_files=(args.motion_file,), sim_dt=args.sim_dt)
     m = mujoco.MjModel.from_xml_path(str(g1.SCENE_XML))
     m.opt.timestep = cfg.sim_dt
     d = mujoco.MjData(m)
@@ -57,6 +61,7 @@ def main():
     gyro_adr = m.sensor(g1.GYRO_SENSOR).adr[0]
     body_ids = np.array([m.body(n).id for n in g1.TRACKED_BODY_NAMES])
     motion = Motion.load(args.motion_file, m, body_ids)
+    clip_end = jnp.full(motion.num_frames, motion.num_frames - 1)
 
     @jax.jit
     def act(frame, anchor_quat, gyro, joint_pos, joint_vel, last_action):
@@ -71,6 +76,8 @@ def main():
             joint_vel,
             last_action,
         )
+        future = future_reference(motion, clip_end, frame, args.future_frames)
+        obs = jnp.concatenate([obs, future])
         obs = jnp.clip(jnp.nan_to_num(obs), -cfg.obs_clip, cfg.obs_clip)
         return policy(obs.astype(jnp.float32))
 
