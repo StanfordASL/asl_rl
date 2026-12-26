@@ -21,8 +21,11 @@ from asl_rl.extras import math_utils as mu
 
 @dataclass(frozen=True)
 class LocomotionConfig:
-    # Bumpy terrain (None: flat ground). Episodes end, as timeouts, at its edge
+    # Bumpy terrain (None: flat ground)
     terrain: BumpyTerrain | None = None
+    # Margin around the terrain's edge (m): robots do not spawn in it, and episodes
+    # end, as timeouts, when they enter it
+    terrain_border: float = 1.0
 
     # Timing (200 Hz physics, 50 Hz control, 20 s episodes)
     ctrl_dt: float = 0.02
@@ -79,7 +82,7 @@ class LocomotionConfig:
     max_tilt: float = 1.2217  # 70 degrees
 
     # Reset pose randomization (plus a uniformly random yaw). On terrain, envs
-    # are spread uniformly over it instead of the xy range
+    # are spread uniformly over it (inside the border) instead of the xy range
     reset_xy_range: tuple[float, float] = (-0.5, 0.5)
     reset_z_range: tuple[float, float] = (0.01, 0.05)
 
@@ -203,6 +206,8 @@ class LocomotionEnv(Environment):
         )
         self.n_substeps = round(cfg.ctrl_dt / cfg.sim_dt)
         self.nu = model.nu
+        if cfg.terrain is not None:
+            self.xy_limit = cfg.terrain.size / 2 - cfg.terrain_border
 
         self.home_qpos = jnp.array(model.keyframe("home").qpos)
         self.default_pose = self.home_qpos[7:]
@@ -322,7 +327,9 @@ class LocomotionEnv(Environment):
         high_xyz = jnp.array([cfg.reset_xy_range[1]] * 2 + [cfg.reset_z_range[1]])
         xyz = jax.random.uniform(pos_key, (3,), minval=low_xyz, maxval=high_xyz)
         if cfg.terrain is not None:
-            xy = cfg.terrain.sample_xy(terrain_key)
+            xy = jax.random.uniform(
+                terrain_key, (2,), minval=-self.xy_limit, maxval=self.xy_limit
+            )
             xyz = xyz.at[:2].set(xy).at[2].add(cfg.terrain.height_at(xy))
         yaw = jax.random.uniform(yaw_key, minval=-jnp.pi, maxval=jnp.pi)
         quat = mu.quat_from_euler_xyz(0.0, 0.0, yaw)
@@ -379,8 +386,8 @@ class LocomotionEnv(Environment):
         terminated = jnp.any(jnp.stack(list(reasons.values())))
         truncated = step >= cfg.episode_length
         if cfg.terrain is not None:
-            edge = cfg.terrain.size / 2 - cfg.terrain.border
-            truncated |= jnp.any(jnp.abs(data.qpos[:2]) > edge)
+            out_of_bounds = jnp.any(jnp.abs(data.qpos[:2]) > self.xy_limit)
+            truncated |= out_of_bounds
         terms = self._reward_terms(state, next_state)
         reward = jnp.nan_to_num(sum(terms.values()) * cfg.ctrl_dt)
         reward = jnp.clip(reward, -cfg.reward_clip, cfg.reward_clip)
@@ -571,9 +578,9 @@ def load_model(sim_dt: float, terrain: BumpyTerrain | None = None) -> mujoco.MjM
     """The G1 scene, optionally with bumpy terrain, plus foot-ground contact sensors"""
     spec = mujoco.MjSpec.from_file(str(g1.SCENE_XML))
     if terrain is not None:
-        # Sink the floor just below the terrain's flat border, so that only
+        # Sink the floor just below the terrain's deepest dip, so that only
         # robots walking off the edge touch it
-        spec.geom("floor").pos[2] = -0.01
+        spec.geom("floor").pos[2] = terrain.heights.min() - 0.01
         terrain.add_to(spec, "terrain", material="grid")
     for body in g1.FOOT_BODY_NAMES:
         spec.add_sensor(

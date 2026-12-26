@@ -1,7 +1,7 @@
 """Bumpy terrain: a large heightfield of smoothed random bumps
 
-By default, the bumps grow from zero height (flat) at -x to full height at +x, so that
-envs spread over the terrain see a range of difficulties, and can learn on easy ground
+By default, the ground goes from flat at -x to its roughest at +x, so that envs spread
+over the terrain see a range of difficulties, and can learn on easy ground
 """
 
 from dataclasses import dataclass
@@ -16,19 +16,18 @@ from scipy.ndimage import gaussian_filter
 
 @dataclass(frozen=True)
 class BumpyTerrain:
-    """Smooth random bumps, whose height can vary from one side to the other"""
+    """Smooth random bumps and dips around z = 0, which can vary in size along x"""
 
     size: float = 30.0
     """Side length of the square terrain (m)"""
     resolution: float = 0.1
     """Grid spacing (m)"""
-    bump_height: tuple[float, float] = (0.0, 0.2)
-    """Max bump height (m) at the -x and +x sides, interpolated in between.
-    Use equal values for uniform bumps"""
+    roughness: tuple[float, float] = (0.0, 0.025)
+    """Standard deviation of the ground height (m) at the -x and +x sides, interpolated
+    in between. The highest bumps and deepest dips are about 4x this. Use equal values
+    for uniform roughness"""
     smoothing: float = 0.2
     """Length scale of the bumps (m): larger is smoother"""
-    border: float = 1.0
-    """Flat margin around the edge, which meets the floor (m)"""
     seed: int = 0
 
     @cached_property
@@ -37,36 +36,30 @@ class BumpyTerrain:
         n = round(self.size / self.resolution) + 1
         noise = np.random.default_rng(self.seed).standard_normal((n, n))
         bumps = gaussian_filter(noise, self.smoothing / self.resolution)
-        bumps = (bumps - bumps.min()) / (bumps.max() - bumps.min())
-        # Fade to zero height over the border, and vary the bump height along x
-        edge = np.minimum(np.arange(n), np.arange(n)[::-1]) * self.resolution
-        fade = np.clip(edge / self.border - 1.0, 0.0, 1.0)
-        return bumps * np.minimum.outer(fade, fade) * np.linspace(*self.bump_height, n)
+        bumps = (bumps - bumps.mean()) / bumps.std()
+        return bumps * np.linspace(*self.roughness, n)  # Vary the roughness along x
 
     def add_to(self, spec: mujoco.MjSpec, name: str, material: str = "") -> None:
         """Add the terrain to a scene, as a world geom"""
         n = self.heights.shape[0]
         half = self.size / 2
-        # MuJoCo rescales the data to [0, 1], then scales it by the peak height
-        peak = float(self.heights.max())
+        # MuJoCo heightfields start at zero: shift and scale the data to [0, 1], then
+        # undo this with the heightfield's size and the geom's position
+        low, high = float(self.heights.min()), float(self.heights.max())
         spec.add_hfield(
             name=name,
-            size=[half, half, peak, 0.05],
+            size=[half, half, high - low, 0.05],
             nrow=n,
             ncol=n,
-            userdata=(self.heights / peak).ravel().tolist(),
+            userdata=((self.heights - low) / (high - low)).ravel().tolist(),
         )
         spec.worldbody.add_geom(
             name=name,
             type=mujoco.mjtGeom.mjGEOM_HFIELD,
             hfieldname=name,
+            pos=[0.0, 0.0, low],
             material=material,
         )
-
-    def sample_xy(self, key: jax.Array) -> jax.Array:
-        """Uniformly random position on the terrain, inside the border"""
-        half = self.size / 2 - self.border
-        return jax.random.uniform(key, (2,), minval=-half, maxval=half)
 
     def height_at(self, xy: jax.Array) -> jax.Array:
         """Ground height (m) below each (..., 2) position, bilinearly interpolated"""
