@@ -85,10 +85,8 @@ class LocomotionConfig:
     # Terminations
     max_tilt: float = 1.2217  # 70 degrees
 
-    # Reset pose randomization (plus a uniformly random yaw). On terrain, envs
-    # are spread uniformly over it (inside the border) instead of the xy range
-    reset_xy_range: tuple[float, float] = (-0.5, 0.5)
-    reset_z_range: tuple[float, float] = (0.01, 0.05)
+    # Height above the ground at reset (m)
+    reset_height_range: tuple[float, float] = (0.01, 0.05)
 
     # Pushes and domain randomization
     push_interval_range: tuple[float, float] = (1.0, 3.0)
@@ -211,7 +209,7 @@ class LocomotionEnv(Environment):
         self.n_substeps = round(cfg.ctrl_dt / cfg.sim_dt)
         self.nu = model.nu
         if cfg.terrain is not None:
-            self.xy_limit = cfg.terrain.size / 2 - cfg.terrain_border
+            self.terrain_xy_limit = cfg.terrain.size / 2 - cfg.terrain_border
 
         self.home_qpos = jnp.array(model.keyframe("home").qpos)
         self.default_pose = self.home_qpos[7:]
@@ -317,7 +315,7 @@ class LocomotionEnv(Environment):
         cfg = self.cfg
         (
             xy_key,
-            z_key,
+            height_key,
             yaw_key,
             cmd_key,
             cmd_interval_key,
@@ -326,15 +324,18 @@ class LocomotionEnv(Environment):
             obs_key,
         ) = jax.random.split(key, 8)
 
-        # Home pose, at a random xy offset, height offset, and yaw
-        if cfg.terrain is None:
-            xy_low, xy_high = cfg.reset_xy_range
-        else:
-            xy_low, xy_high = -self.xy_limit, self.xy_limit
-        z_low, z_high = cfg.reset_z_range
-        xy = jax.random.uniform(xy_key, (2,), minval=xy_low, maxval=xy_high)
-        z = jax.random.uniform(z_key, minval=z_low, maxval=z_high)
-        xyz = jnp.append(xy, self._ground_height(xy) + z)
+        # Home pose, just above the ground, with a random yaw (and position, on terrain)
+        xy = jnp.zeros(2)
+        if cfg.terrain is not None:
+            xy = jax.random.uniform(
+                xy_key,
+                (2,),
+                minval=-self.terrain_xy_limit,
+                maxval=self.terrain_xy_limit,
+            )
+        low, high = cfg.reset_height_range
+        height = jax.random.uniform(height_key, minval=low, maxval=high)
+        xyz = jnp.append(xy, self._ground_height(xy) + height)
         yaw = jax.random.uniform(yaw_key, minval=-jnp.pi, maxval=jnp.pi)
         quat = mu.quat_from_euler_xyz(0.0, 0.0, yaw)
         qpos = self.home_qpos.at[:3].add(xyz).at[3:7].set(quat)
@@ -390,7 +391,7 @@ class LocomotionEnv(Environment):
         terminated = jnp.any(jnp.stack(list(reasons.values())))
         truncated = step >= cfg.episode_length
         if cfg.terrain is not None:
-            out_of_bounds = jnp.any(jnp.abs(data.qpos[:2]) > self.xy_limit)
+            out_of_bounds = jnp.any(jnp.abs(data.qpos[:2]) > self.terrain_xy_limit)
             truncated |= out_of_bounds
         terms = self._reward_terms(state, next_state)
         reward = jnp.nan_to_num(sum(terms.values()) * cfg.ctrl_dt)
