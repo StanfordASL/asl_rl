@@ -59,12 +59,24 @@ class BumpyTerrain:
 
     def height_at(self, xy: jax.Array) -> jax.Array:
         """Ground height (m) below each (..., 2) position, bilinearly interpolated"""
-        n = self.heights.shape[0]
-        grid = (xy + self.size / 2) / self.resolution
-        grid = jnp.clip(grid, 0.0, n - 1.001)
-        x0, y0 = grid[..., 0].astype(int), grid[..., 1].astype(int)
-        fx, fy = grid[..., 0] % 1, grid[..., 1] % 1
-        h = jnp.asarray(self.heights, dtype=jnp.float32)
-        top = h[y0, x0] * (1 - fx) + h[y0, x0 + 1] * fx
-        bottom = h[y0 + 1, x0] * (1 - fx) + h[y0 + 1, x0 + 1] * fx
-        return top * (1 - fy) + bottom * fy
+        heights = jnp.asarray(self.heights, dtype=jnp.float32)
+
+        # Position in units of grid cells, from the (-x, -y) corner of the terrain
+        grid_xy = (xy + self.size / 2) / self.resolution
+        # Clamp to the map. The 0.001 keeps the edge inside the last cell, so col + 1 exists
+        grid_xy = jnp.clip(grid_xy, 0.0, heights.shape[0] - 1.001)
+
+        # Split into the cell's indices, and the fractional position within the cell
+        cell = grid_xy.astype(int)
+        col, row = cell[..., 0], cell[..., 1]
+        frac = grid_xy % 1
+        frac_x, frac_y = frac[..., 0], frac[..., 1]
+
+        # Heights at the cell's corners, named by their (x, y) side
+        low_low, high_low = heights[row, col], heights[row, col + 1]
+        low_high, high_high = heights[row + 1, col], heights[row + 1, col + 1]
+
+        # Interpolate along x on the cell's two y sides, then along y between them
+        height_low_y = low_low * (1 - frac_x) + high_low * frac_x
+        height_high_y = low_high * (1 - frac_x) + high_high * frac_x
+        return height_low_y * (1 - frac_y) + height_high_y * frac_y
