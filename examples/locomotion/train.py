@@ -3,7 +3,7 @@ from pathlib import Path
 
 from demos import load_demos
 from env import AMPLocomotionConfig, LocomotionConfig, LocomotionEnv
-from terrain import Terrain
+from terrain import BumpyTerrain
 
 from asl_rl import MLP, OnPolicyRunner, PPOConfig
 from asl_rl.extras.amp import AMP, AMPConfig
@@ -18,7 +18,7 @@ def main():
     parser.add_argument("--num-gpus", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--log-dir", type=str, help="Default: logs/locomotion")
-    parser.add_argument("--terrain", action="store_true", help="Train on rough terrain")
+    parser.add_argument("--terrain", action="store_true", help="Train on bumpy terrain")
     parser.add_argument("--amp", action="store_true", help="Train with a motion prior")
     parser.add_argument(
         "--motion-dir", type=str, help="Retargeted BONES-SEED, for --amp"
@@ -53,7 +53,7 @@ def main():
     )
 
     config_cls = AMPLocomotionConfig if args.amp else LocomotionConfig
-    env_cfg = config_cls(terrain=Terrain() if args.terrain else None)
+    env_cfg = config_cls(terrain=BumpyTerrain() if args.terrain else None)
     env = LocomotionEnv(env_cfg, num_envs_per_device=ppo_cfg.num_envs_per_device)
 
     actor = MLP(

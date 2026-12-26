@@ -1,4 +1,4 @@
-"""Velocity-tracking locomotion for the Unitree G1, on flat or rough ground
+"""Velocity-tracking locomotion for the Unitree G1, on flat or bumpy ground
 
 Based on the velocity task in MJLab
 """
@@ -13,7 +13,7 @@ import mujoco
 import numpy as np
 from flax import struct
 from mujoco import mjx
-from terrain import Terrain
+from terrain import BumpyTerrain
 
 from asl_rl import Environment, Observation
 from asl_rl.extras import math_utils as mu
@@ -21,8 +21,8 @@ from asl_rl.extras import math_utils as mu
 
 @dataclass(frozen=True)
 class LocomotionConfig:
-    # Rough terrain (None: flat ground). Episodes end, as timeouts, at its edge
-    terrain: Terrain | None = None
+    # Bumpy terrain (None: flat ground). Episodes end, as timeouts, at its edge
+    terrain: BumpyTerrain | None = None
 
     # Timing (200 Hz physics, 50 Hz control, 20 s episodes)
     ctrl_dt: float = 0.02
@@ -180,7 +180,7 @@ class LocomotionState:
 
 
 class LocomotionEnv(Environment):
-    """Velocity-tracking locomotion for the Unitree G1, on flat or rough ground"""
+    """Velocity-tracking locomotion for the Unitree G1, on flat or bumpy ground"""
 
     def __init__(
         self,
@@ -567,8 +567,8 @@ class LocomotionEnv(Environment):
 # Helpers #
 
 
-def load_model(sim_dt: float, terrain: Terrain | None = None) -> mujoco.MjModel:
-    """The G1 scene, optionally with rough terrain, plus foot-ground contact sensors"""
+def load_model(sim_dt: float, terrain: BumpyTerrain | None = None) -> mujoco.MjModel:
+    """The G1 scene, optionally with bumpy terrain, plus foot-ground contact sensors"""
     spec = mujoco.MjSpec.from_file(str(g1.SCENE_XML))
     if terrain is not None:
         # Sink the floor just below the terrain's flat border, so that only

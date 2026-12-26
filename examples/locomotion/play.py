@@ -26,7 +26,7 @@ import mujoco
 import mujoco.viewer
 import numpy as np
 from env import ActorObs, LocomotionConfig, load_model, projected_gravity
-from terrain import Terrain
+from terrain import BumpyTerrain
 
 from asl_rl import latest_checkpoint, load_policy
 
@@ -46,7 +46,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=str, help="Default: latest in log dir")
     parser.add_argument("--log-dir", type=str, help="Default: logs/locomotion")
-    parser.add_argument("--terrain", action="store_true", help="Play on rough terrain")
+    parser.add_argument("--terrain", action="store_true", help="Play on bumpy terrain")
     args = parser.parse_args()
 
     repo_dir = Path(__file__).parent.parent.parent
@@ -55,7 +55,7 @@ def main():
     policy = load_policy(checkpoint_path)
     print(f"Loaded policy from {checkpoint_path}")
 
-    cfg = LocomotionConfig(terrain=Terrain() if args.terrain else None)
+    cfg = LocomotionConfig(terrain=BumpyTerrain() if args.terrain else None)
     m = load_model(cfg.sim_dt, cfg.terrain)
     d = mujoco.MjData(m)
     n_substeps = round(cfg.ctrl_dt / cfg.sim_dt)

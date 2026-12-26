@@ -1,7 +1,7 @@
-"""Rough terrain: a large heightfield of smoothed random bumps
+"""Bumpy terrain: a large heightfield of smoothed random bumps
 
-The bumps grow from zero height (flat) at -x to full height at +x, so that envs
-spread over the terrain see a range of difficulties, and can learn on easy ground
+By default, the bumps grow from zero height (flat) at -x to full height at +x, so that
+envs spread over the terrain see a range of difficulties, and can learn on easy ground
 """
 
 from dataclasses import dataclass
@@ -15,13 +15,16 @@ from scipy.ndimage import gaussian_filter
 
 
 @dataclass(frozen=True)
-class Terrain:
+class BumpyTerrain:
+    """Smooth random bumps, whose height can vary from one side to the other"""
+
     size: float = 30.0
     """Side length of the square terrain (m)"""
     resolution: float = 0.1
     """Grid spacing (m)"""
-    max_height: float = 0.2
-    """Bump height (m): the terrain spans [0, max_height]"""
+    bump_height: tuple[float, float] = (0.0, 0.2)
+    """Max bump height (m) at the -x and +x sides, interpolated in between.
+    Use equal values for uniform bumps"""
     smoothing: float = 0.2
     """Length scale of the bumps (m): larger is smoother"""
     border: float = 1.0
@@ -35,23 +38,23 @@ class Terrain:
         noise = np.random.default_rng(self.seed).standard_normal((n, n))
         bumps = gaussian_filter(noise, self.smoothing / self.resolution)
         bumps = (bumps - bumps.min()) / (bumps.max() - bumps.min())
-        # Fade to zero height over the border, and ramp up the height along x
+        # Fade to zero height over the border, and vary the bump height along x
         edge = np.minimum(np.arange(n), np.arange(n)[::-1]) * self.resolution
         fade = np.clip(edge / self.border - 1.0, 0.0, 1.0)
-        heights = bumps * np.minimum.outer(fade, fade) * np.linspace(0.0, 1.0, n)
-        return self.max_height * heights / heights.max()
+        return bumps * np.minimum.outer(fade, fade) * np.linspace(*self.bump_height, n)
 
     def add_to(self, spec: mujoco.MjSpec, name: str, material: str = "") -> None:
         """Add the terrain to a scene, as a world geom"""
         n = self.heights.shape[0]
         half = self.size / 2
-        # MuJoCo rescales the data to [0, 1], then scales it by max_height
+        # MuJoCo rescales the data to [0, 1], then scales it by the peak height
+        peak = float(self.heights.max())
         spec.add_hfield(
             name=name,
-            size=[half, half, self.max_height, 0.05],
+            size=[half, half, peak, 0.05],
             nrow=n,
             ncol=n,
-            userdata=(self.heights / self.max_height).ravel().tolist(),
+            userdata=(self.heights / peak).ravel().tolist(),
         )
         spec.worldbody.add_geom(
             name=name,
