@@ -1,8 +1,4 @@
-"""Bumpy terrain: a large heightfield of smoothed random bumps
-
-By default, the ground goes from flat at -x to its roughest at +x, so that envs spread
-over the terrain see a range of difficulties, and can learn on easy ground
-"""
+"""Terrains (for locomotion, etc.)"""
 
 from dataclasses import dataclass
 from functools import cached_property
@@ -16,7 +12,7 @@ from scipy.ndimage import gaussian_filter
 
 @dataclass(frozen=True)
 class BumpyTerrain:
-    """Smooth random bumps and dips around z = 0, which can vary in size along x"""
+    """A random heightfield of smooth bumps, with the option to vary size along x"""
 
     size: float = 30.0
     """Side length of the square terrain (m)"""
