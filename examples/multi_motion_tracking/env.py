@@ -80,8 +80,9 @@ class TrackingConfig:
     adaptive_ema_alpha: float = 0.001
 
     # Actuation delay: the PD target follows the previous action for this many
-    # physics substeps (sampled per episode)
-    action_delay_substeps: tuple[int, int] = (1, 3)
+    # physics substeps (sampled per episode). Off by default, as in BeyondMimic; try
+    # (1, 3) for some robustness to delays on hardware
+    action_delay_substeps: tuple[int, int] = (0, 0)
 
     # Pushes and domain randomization. Random pushes are off by default, as the world
     # model can't predict them (try (0.5, 0.5, 0.2, 0.52, 0.52, 0.78) for evaluation)
