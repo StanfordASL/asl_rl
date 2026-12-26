@@ -581,7 +581,7 @@ def load_model(sim_dt: float, terrain: BumpyTerrain | None = None) -> mujoco.MjM
         # Sink the floor just below the terrain's deepest dip, so that only
         # robots walking off the edge touch it
         spec.geom("floor").pos[2] = terrain.heights.min() - 0.01
-        terrain.add_to(spec, "terrain", material="grid")
+        terrain.add_to_spec(spec, "terrain", material="grid")
     for body in g1.FOOT_BODY_NAMES:
         spec.add_sensor(
             name=f"{body}_contact",

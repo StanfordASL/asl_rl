@@ -39,8 +39,8 @@ class BumpyTerrain:
         bumps = (bumps - bumps.mean()) / bumps.std()
         return bumps * np.linspace(*self.roughness, n)  # Vary the roughness along x
 
-    def add_to(self, spec: mujoco.MjSpec, name: str, material: str = "") -> None:
-        """Add the terrain to a scene, as a world geom"""
+    def add_to_spec(self, spec: mujoco.MjSpec, name: str, material: str = "") -> None:
+        """Add the terrain to a MuJoCo spec, as a heightfield geom on the world body"""
         n = self.heights.shape[0]
         half = self.size / 2
         # MuJoCo heightfields start at zero: shift and scale the data to [0, 1], then
