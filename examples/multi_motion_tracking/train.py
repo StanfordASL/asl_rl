@@ -30,7 +30,10 @@ def main():
     env = TrackingEnv(env_cfg, num_envs_per_device=cfg.num_envs_per_device)
     actor = MLP(env.action_dim, (1024, 512, 256), "elu", output_init_scale=0.01)
     critic = MLP(1, (512, 256, 128), "elu", output_init_scale=1.0)
-    world_model = WorldModel(env.action_dim, env_cfg.ctrl_dt, env.n_substeps)
+    # Wider than the single-clip default: slower, but fewer failed clips at convergence
+    world_model = WorldModel(
+        env.action_dim, env_cfg.ctrl_dt, env.n_substeps, hidden_dims=(2048, 2048, 2048)
+    )
 
     # We'll use wandb for this example, as training takes a while
     run_name = f"{len(args.motion_files)}clips-supermimic"

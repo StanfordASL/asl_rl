@@ -32,6 +32,7 @@ FOOT_GEOM_NAMES = tuple(
 )
 
 # Body the reference motion is anchored to, and the body whose COM is randomized.
+# TODO: consider anchoring to the pelvis (the tree root), as SuperMimic does
 ANCHOR_BODY = "torso_link"
 COM_RANDOMIZATION_BODY = "torso_link"
 

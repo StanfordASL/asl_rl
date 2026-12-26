@@ -30,16 +30,29 @@ python examples/multi_motion_tracking/train.py --motion-files \
     $(sed "s|.*|<YOUR_FRAX_DIRECTORY>/data/lafan1_frax/&.npz|" examples/multi_motion_tracking/lafan1_40_clips.txt)
 ```
 
-To evaluate, we play each clip in full from its first frame (4 times each, as the simulator isn't bit-deterministic), and count a clip as failed if any training termination triggers. On a single RTX 4090 (about 35 minutes per 10000 iterations):
+To evaluate, we play each clip in full from its first frame (8 times each, as the simulator isn't bit-deterministic), and count a clip as failed if any training termination triggers. On a single RTX 4090 (about 40 minutes per 10000 iterations), averaged over two seeds:
 
 | (deterministic policy, nominal sim) | Failed clips (of 40) | Body position error |
 |---|---|---|
-| 10000 iterations | 7.5 | 3.9 cm |
-| 20000 iterations | 2.0 | 3.6 cm |
-| 30000 iterations | 2.25 | 3.4 cm |
-| 30000 iterations, second seed | 5.0 | 3.4 cm |
+| 10000 iterations | 3.1 | 3.6 cm |
+| 20000 iterations | 3.0 | 3.3 cm |
+| 30000 iterations | 1.1 | 3.2 cm |
 
-Across seeds, the hardest clips are `jumps1_subject2` and `sprint1_subject4`. With the training domain randomization, observation noise and pushes all turned on, 9-13 clips fail; most of this comes from the domain randomization (low foot friction and action delay).
+At 30000 iterations, with the training domain randomization turned on, about 4 clips fail, and with random pushes (see below), 4.5-6.
+
+Ablations at 30000 iterations (the failed clips vary by about ±1.5 between seeds and checkpoints, so smaller differences are noise):
+
+| | Failed clips (of 40) | Training time |
+|---|---|---|
+| This example | 1.1 (2 seeds) | 121 min |
+| 1024-wide world model | 2.6 (3 seeds) | 91 min |
+| 512-wide world model | 5.4 | 82 min |
+| Imagined rollouts of 16 steps, rather than 32 | 6.3 | 58 min |
+| 512-wide actor | 4.4 | 87 min |
+| Uniform rather than adaptive sampling | 3.0 (2 seeds) | 92 min |
+| Without the end-effector termination | 3.1, vs 1.5 for the 1024-wide world model (counting falls only) | 91 min |
+
+(The ablations other than the world model's width use the 1024-wide world model. With uniform sampling, the same few hard clips fail every time.)
 
 To watch the policy on one of the clips:
 
@@ -48,6 +61,6 @@ python examples/multi_motion_tracking/play.py --motion-file <YOUR_FRAX_DIRECTORY
 ```
 
 A few notes:
-- Random pushes are off by default, as the world model can't predict them. The policy is still fairly robust to them: on the 40 clips, 4-11 fail with pushes, depending on the seed. Training with pushes (and leaving the pushed transitions out of the world model's training) didn't make a noticeable difference
+- Random pushes are off by default, as the world model can't predict them. Training with pushes (and leaving the pushed transitions out of the world model's training) didn't make a noticeable difference
 - The policy is deterministic (with a little action noise when collecting data), and the checkpointed policy is an exponential moving average of the trained one. Checkpoints load with `load_policy` as usual
 - See also the fast follow-ups to SuperMimic, [XMimic](https://github.com/nico-bohlinger/xmimic) and [MimicNow](https://github.com/wangyenjen/MimicNow), which this implementation borrows from
