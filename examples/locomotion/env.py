@@ -34,7 +34,8 @@ class LocomotionConfig:
 
     # Body-frame velocity commands (vx, vy, wz), resampled every few seconds. Some
     # envs are commanded to stand still, some to only walk forward, and some to
-    # only turn in place
+    # only turn in place. In case of overlap, standing takes priority, then forward,
+    # so the actual forward and turn fractions are slightly lower
     cmd_lin_vel_x: tuple[float, float] = (-1.0, 1.0)
     cmd_lin_vel_y: tuple[float, float] = (-1.0, 1.0)
     cmd_ang_vel_z: tuple[float, float] = (-1.0, 1.0)
@@ -42,6 +43,9 @@ class LocomotionConfig:
     cmd_standing_fraction: float = 0.1
     cmd_forward_only_fraction: float = 0.2
     cmd_turn_only_fraction: float = 0.2
+    # Slowest forward-only and turn-only commands
+    cmd_min_forward_speed: float = 0.3
+    cmd_min_turn_rate: float = 0.2
 
     # Actor observation noise (uniform half-widths)
     noise_base_ang_vel: float = 0.2
@@ -312,25 +316,25 @@ class LocomotionEnv(Environment):
     def _reset(self, key: jax.Array, step: jax.Array):
         cfg = self.cfg
         (
-            pos_key,
+            xy_key,
+            z_key,
             yaw_key,
             cmd_key,
             cmd_interval_key,
             push_key,
             dr_key,
             obs_key,
-            terrain_key,
         ) = jax.random.split(key, 8)
 
         # Home pose, at a random xy offset, height offset, and yaw
-        low_xyz = jnp.array([cfg.reset_xy_range[0]] * 2 + [cfg.reset_z_range[0]])
-        high_xyz = jnp.array([cfg.reset_xy_range[1]] * 2 + [cfg.reset_z_range[1]])
-        xyz = jax.random.uniform(pos_key, (3,), minval=low_xyz, maxval=high_xyz)
-        if cfg.terrain is not None:
-            xy = jax.random.uniform(
-                terrain_key, (2,), minval=-self.xy_limit, maxval=self.xy_limit
-            )
-            xyz = xyz.at[:2].set(xy).at[2].add(cfg.terrain.height_at(xy))
+        if cfg.terrain is None:
+            xy_low, xy_high = cfg.reset_xy_range
+        else:
+            xy_low, xy_high = -self.xy_limit, self.xy_limit
+        z_low, z_high = cfg.reset_z_range
+        xy = jax.random.uniform(xy_key, (2,), minval=xy_low, maxval=xy_high)
+        z = jax.random.uniform(z_key, minval=z_low, maxval=z_high)
+        xyz = jnp.append(xy, self._ground_height(xy) + z)
         yaw = jax.random.uniform(yaw_key, minval=-jnp.pi, maxval=jnp.pi)
         quat = mu.quat_from_euler_xyz(0.0, 0.0, yaw)
         qpos = self.home_qpos.at[:3].add(xyz).at[3:7].set(quat)
@@ -629,15 +633,22 @@ def sample_command(key: jax.Array, cfg: LocomotionConfig) -> jax.Array:
     command = jax.random.uniform(
         vel_key, (3,), minval=ranges[:, 0], maxval=ranges[:, 1]
     )
-    forward_command = jnp.array([jnp.maximum(jnp.abs(command[0]), 0.3), 0.0, 0.0])
-    turn_wz = jnp.sign(command[2]) * jnp.maximum(jnp.abs(command[2]), 0.2)
-    turn_command = jnp.array([0.0, 0.0, turn_wz])
-    is_forward = jax.random.uniform(forward_key) < cfg.cmd_forward_only_fraction
+    vx, _, wz = command
+
+    # Forward-only and turn-only commands, with a minimum speed
+    forward_speed = jnp.maximum(jnp.abs(vx), cfg.cmd_min_forward_speed)
+    turn_rate = jnp.sign(wz) * jnp.maximum(jnp.abs(wz), cfg.cmd_min_turn_rate)
+    forward_command = jnp.array([forward_speed, 0.0, 0.0])
+    turn_command = jnp.array([0.0, 0.0, turn_rate])
+    standing_command = jnp.zeros(3)
+
+    # Pick the type of command. If several apply, the last one here wins
     is_turn = jax.random.uniform(turn_key) < cfg.cmd_turn_only_fraction
+    is_forward = jax.random.uniform(forward_key) < cfg.cmd_forward_only_fraction
     is_standing = jax.random.uniform(standing_key) < cfg.cmd_standing_fraction
     command = jnp.where(is_turn, turn_command, command)
     command = jnp.where(is_forward, forward_command, command)
-    return jnp.where(is_standing, jnp.zeros(3), command)
+    return jnp.where(is_standing, standing_command, command)
 
 
 def sample_steps(key: jax.Array, time_range: tuple[float, float], dt: float):

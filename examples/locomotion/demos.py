@@ -36,17 +36,21 @@ def select_clips(metadata: str | Path, seed: int = 0) -> list[str]:
     every clip"""
     with open(metadata, newline="") as f:
         rows = [
-            r
-            for r in csv.DictReader(f)
-            if r["category"] == "Basic Locomotion Neutral" and r["is_mirror"] == "False"
+            row
+            for row in csv.DictReader(f)
+            if row["category"] == "Basic Locomotion Neutral"
+            and row["is_mirror"] == "False"
         ]
     rng = np.random.default_rng(seed)
     clips = []
-    for pattern, n in CLIPS.items():
+    for pattern, max_clips in CLIPS.items():
         names = [
-            r["filename"] for r in rows if re.fullmatch(pattern, r["content_name"])
+            row["filename"]
+            for row in rows
+            if re.fullmatch(pattern, row["content_name"])
         ]
-        clips += [str(x) for x in rng.choice(names, min(n, len(names)), replace=False)]
+        num_clips = min(max_clips, len(names))
+        clips += [str(name) for name in rng.choice(names, num_clips, replace=False)]
     return clips
 
 
@@ -54,27 +58,32 @@ def load_demos(
     motion_dir: str | Path, metadata: str | Path, env: LocomotionEnv
 ) -> jax.Array:
     """AMP features for every transition in the clips, and their mirror images"""
+    vmap_features = jax.vmap(amp_features, in_axes=(0, 0, None))
     demos = []
     for name in select_clips(metadata):
         with np.load(Path(motion_dir) / f"{name}.npz") as f:
             q, fps = f["q"], float(f["fps"])
-            names = [str(n) for n in f["joint_names"]]
+            joint_names = [str(n) for n in f["joint_names"]]
+
         # Match the policy's transitions, which are one control step apart
         q = resample(q, fps, env.cfg.ctrl_dt)
+
+        # AMP pose of each frame, with the joints in the env's order
         gravity = projected_gravity(mu.normalize(q[:, 3:7]))
-        joint_pos = q[:, [7 + names.index(n) for n in env.joint_names]]
+        joint_pos = q[:, [7 + joint_names.index(n) for n in env.joint_names]]
         amp_poses = jnp.concatenate([gravity, joint_pos - env.default_pose], axis=1)
+
         # Human walking is not perfectly symmetric, but the policy should be
         mirrored_poses = jax.vmap(env.mirror_amp_pose)(amp_poses)
-        vmap_features = jax.vmap(amp_features, in_axes=(0, 0, None))
-        for x in (amp_poses, mirrored_poses):
-            demos.append(vmap_features(x[:-1], x[1:], env.cfg.ctrl_dt))
+        for poses in (amp_poses, mirrored_poses):
+            demos.append(vmap_features(poses[:-1], poses[1:], env.cfg.ctrl_dt))
     return jnp.concatenate(demos).astype(jnp.float32)
 
 
 def resample(x: np.ndarray, fps: float, dt: float) -> np.ndarray:
     """Linear interpolation of frames x, recorded at fps, to a period of dt"""
-    t = np.arange(0.0, (len(x) - 1) / fps, dt) * fps
-    i = np.minimum(t.astype(int), len(x) - 2)
-    w = (t - i)[:, None]
-    return (1 - w) * x[i] + w * x[i + 1]
+    duration = (len(x) - 1) / fps
+    frame = np.arange(0.0, duration, dt) * fps  # Fractional frame index
+    prev_frame = np.minimum(frame.astype(int), len(x) - 2)
+    weight = (frame - prev_frame)[:, None]
+    return (1 - weight) * x[prev_frame] + weight * x[prev_frame + 1]
