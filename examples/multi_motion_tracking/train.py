@@ -2,7 +2,12 @@
 
 import argparse
 import dataclasses
+import os
 from pathlib import Path
+
+# JAX preallocates 75% of GPU memory by default, which isn't enough for the large actor
+# with 4096 envs on a 24 GB GPU
+os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.95")
 
 from env import TrackingConfig, TrackingEnv
 
@@ -28,9 +33,10 @@ def main():
     )
     env_cfg = TrackingConfig(motion_files=tuple(args.motion_files))
     env = TrackingEnv(env_cfg, num_envs_per_device=cfg.num_envs_per_device)
-    actor = MLP(env.action_dim, (1024, 512, 256), "elu", output_init_scale=0.01)
+    # The actor and world model are wider than the single-clip defaults: slower, but
+    # fewer failed clips at convergence
+    actor = MLP(env.action_dim, (2048, 1024, 512, 256), "elu", output_init_scale=0.01)
     critic = MLP(1, (512, 256, 128), "elu", output_init_scale=1.0)
-    # Wider than the single-clip default: slower, but fewer failed clips at convergence
     world_model = WorldModel(
         env.action_dim, env_cfg.ctrl_dt, env.n_substeps, hidden_dims=(2048, 2048, 2048)
     )

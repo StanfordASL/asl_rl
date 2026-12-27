@@ -30,29 +30,31 @@ python examples/multi_motion_tracking/train.py --motion-files \
     $(sed "s|.*|<YOUR_FRAX_DIRECTORY>/data/lafan1_frax/&.npz|" examples/multi_motion_tracking/lafan1_40_clips.txt)
 ```
 
-To evaluate, we play each clip in full from its first frame (8 times each, as the simulator isn't bit-deterministic), and count a clip as failed if any training termination triggers. On a single RTX 4090 (about 40 minutes per 10000 iterations), averaged over two seeds:
+To evaluate, we play each clip in full from its first frame (8 times each, as the simulator isn't bit-deterministic), and count a clip as failed if any training termination triggers. On a single RTX 4090 (about 45 minutes per 10000 iterations):
 
 | (deterministic policy, nominal sim) | Failed clips (of 40) | Body position error |
 |---|---|---|
-| 10000 iterations | 3.1 | 3.6 cm |
-| 20000 iterations | 3.0 | 3.3 cm |
-| 30000 iterations | 1.1 | 3.2 cm |
+| 10000 iterations | 3.6 | 3.6 cm |
+| 20000 iterations | 4.0 | 3.3 cm |
+| 30000 iterations | 0.9 | 3.2 cm |
 
-At 30000 iterations, with the training domain randomization turned on, about 4 clips fail, and with random pushes (see below), 4.5-6.
+At 30000 iterations, with the training domain randomization turned on, about 3.5 clips fail, and with random pushes (see below), 4-5.
 
-Ablations at 30000 iterations (the failed clips vary by about ±1.5 between seeds and checkpoints, so smaller differences are noise):
+Ablations at 30000 iterations (the failed clips vary by about ±1.5 between seeds and checkpoints, so smaller differences are noise; where noted, we also average the 26000, 28000 and 30000 checkpoints):
 
 | | Failed clips (of 40) | Training time |
 |---|---|---|
-| This example | 1.1 (2 seeds) | 121 min |
+| This example | 0.9 (1.5 averaged over checkpoints) | 133 min |
+| 1024-512-256 actor | 1.1 (2 seeds; 1.9 averaged over checkpoints) | 121 min |
 | 1024-wide world model | 2.6 (3 seeds) | 91 min |
 | 512-wide world model | 5.4 | 82 min |
 | Imagined rollouts of 16 steps, rather than 32 | 6.3 | 58 min |
-| 512-wide actor | 4.4 | 87 min |
+| 512-256-128 actor | 4.4 | 87 min |
 | Uniform rather than adaptive sampling | 3.0 (2 seeds) | 92 min |
 | Without the end-effector termination | 3.1, vs 1.5 for the 1024-wide world model (counting falls only) | 91 min |
+| Linearly decaying the policy's learning rate to a tenth | 1.4 (1.3 averaged over checkpoints) | 132 min |
 
-(The ablations other than the world model's width use the 1024-wide world model. With uniform sampling, the same few hard clips fail every time.)
+(The ablations from the 1024-wide world model down use a 1024-512-256 actor, and all but the world model's width use the 1024-wide world model. With uniform sampling, the same few hard clips fail every time. A cosine learning rate decay didn't clearly help either, with either actor.)
 
 To watch the policy on one of the clips:
 
