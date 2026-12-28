@@ -32,8 +32,10 @@ FOOT_GEOM_NAMES = tuple(
 )
 
 # Body the reference motion is anchored to, and the body whose COM is randomized.
-# TODO: consider anchoring to the pelvis (the tree root), as SuperMimic does
-ANCHOR_BODY = "torso_link"
+# Unlike BeyondMimic (the torso), we anchor to the pelvis, as SuperMimic and XMimic do:
+# it's the root of the world model's state (and where the IMU is), so the anchor terms
+# don't depend on the waist joints
+ANCHOR_BODY = "pelvis"
 COM_RANDOMIZATION_BODY = "torso_link"
 
 # Bodies tracked by the motion command, in mjlab order.

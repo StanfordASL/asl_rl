@@ -375,13 +375,18 @@ class TrackingEnv(ModelBasedEnvironment):
         return self._get_obs(data, task.frame, task.last_act, task.encoder_bias, key)
 
     def model_step(
-        self, snapshot: Snapshot, action: jax.Array, physics: FloatingBase
-    ) -> tuple[Snapshot, jax.Array, jax.Array]:
+        self,
+        key: jax.Array,
+        snapshot: Snapshot,
+        action: jax.Array,
+        physics: FloatingBase,
+    ) -> tuple[Observation, Snapshot, jax.Array, jax.Array]:
         # As in step, but on the predicted physics, and with smooth terminations
         cfg, task = self.cfg, snapshot.task
         frame = jnp.minimum(task.frame + 1, self.clip_end[task.frame])
         ref_motion = self.motion[frame]
-        robot_motion = self._data_to_robot_motion(self._kinematics(physics))
+        data = self._kinematics(physics)
+        robot_motion = self._data_to_robot_motion(data)
         reanchored_motion = reanchor(ref_motion, robot_motion)
         terms = self._reward_terms(
             ref_motion, robot_motion, reanchored_motion, action, task.last_act
@@ -395,7 +400,8 @@ class TrackingEnv(ModelBasedEnvironment):
         next_snapshot = snapshot._replace(
             physics=physics, task=task.replace(frame=frame, last_act=action)
         )
-        return next_snapshot, reward, 1.0 - survival
+        obs = self._get_obs(data, frame, action, task.encoder_bias, key)
+        return obs, next_snapshot, reward, 1.0 - survival
 
     def _kinematics(self, physics: FloatingBase) -> mjx.Data:
         # Body poses, velocities, and sensors of a (predicted) state, differentiably

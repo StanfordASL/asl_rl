@@ -6,13 +6,14 @@ On top of the tracking example, this example adds:
 - **Many clips**: the clips are concatenated, and each episode starts somewhere in one clip, and ends with it
 - **Upcoming reference frames**: the next 10 reference frames (anchor pose relative to the current reference heading, and joint positions) are added to the observations, so the policy knows which way the motion is going
 - **Model-based training**: the env implements the extra methods needed by `asl_rl/extras/supermimic.py`
+- **Pelvis anchor**: the reference is anchored to the pelvis rather than the torso (as in SuperMimic and XMimic). The pelvis is the root of the world model's state, and where the IMU is, so the anchor's reward and termination terms don't depend on the waist joints. In a short test, this gave slightly lower tracking errors (about 0.25 cm) and fewer failed clips early on
 - **Left-right symmetry**: the env also gives the mirror maps of its observations, actions and sim parameters, so the actor, critic and world model can be kept exactly symmetric (see below)
 
 ## SuperMimic
 
 SuperMimic fits a world model to the simulator's transitions as it trains, and trains the policy by backpropagating its return through short imagined rollouts of the world model (with a critic to bootstrap the value past the end of the rollout). Since the reward is a differentiable function of the predicted state, the policy gets an analytic gradient, rather than PPO's sampled one.
 
-The algorithm lives in [`asl_rl/extras/supermimic.py`](../../asl_rl/extras/supermimic.py), with the world model in [`asl_rl/extras/world_model.py`](../../asl_rl/extras/world_model.py). The env only needs three extra (differentiable) methods: `model_snapshot` (what to keep of a state in the replay buffer), `model_observation` and `model_step` (the observation, reward and a smooth version of the termination, for a predicted state). Here, these reuse the same observation and reward code as `step`, on body poses from MuJoCo's own (JAX) forward kinematics of the predicted state, so the imagined task is the same as the simulated one.
+The algorithm lives in [`asl_rl/extras/supermimic.py`](../../asl_rl/extras/supermimic.py), with the world model in [`asl_rl/extras/world_model.py`](../../asl_rl/extras/world_model.py). The env only needs three extra (differentiable) methods: `model_snapshot` (what to keep of a state in the replay buffer), `model_observation` (the observation of a snapshot) and `model_step` (the next observation, reward and a smooth version of the termination, for a predicted state, as `step` returns them). Here, these reuse the same observation and reward code as `step`, on body poses from MuJoCo's own (JAX) forward kinematics of the predicted state, so the imagined task is the same as the simulated one. Backpropagating through the imagined rollouts is the bulk of each iteration's time; the runner checkpoints each imagined step (`jax.checkpoint`), so that its intermediate values are recomputed in the backward pass rather than stored, which is much faster here.
 
 On a single clip, SuperMimic is much faster than PPO. On a single RTX 4090, with 4096 envs on `dance1_subject1` (measured with no upcoming reference frames, and the tracking example's 512-256-128 actor):
 
@@ -31,7 +32,7 @@ python examples/multi_motion_tracking/train.py --motion-files \
     $(sed "s|.*|<YOUR_FRAX_DIRECTORY>/data/lafan1_frax/&.npz|" examples/multi_motion_tracking/lafan1_40_clips.txt)
 ```
 
-To evaluate, we play each clip in full from its first frame (8 times each, as the simulator isn't bit-deterministic), and count a clip as failed if any training termination triggers. We also evaluate on 427 BONES-SEED clips that the policy never trains on (sampled across its categories, from the clips used by MimicNow, 4 times each), to see how well the policy generalizes to new motions. On a single RTX 4090, after 10000 iterations (51 minutes):
+To evaluate, we play each clip in full from its first frame (8 times each, as the simulator isn't bit-deterministic), and count a clip as failed if any training termination triggers. We also evaluate on 427 BONES-SEED clips that the policy never trains on (sampled across its categories, from the clips used by MimicNow, 4 times each), to see how well the policy generalizes to new motions. On a single RTX 4090, after 10000 iterations (about 42 minutes; the results below were measured with the torso anchor):
 
 | (deterministic policy, nominal sim) | Failed clips (of 40) | Body position error | Failed held-out clips (of 427) | Body position error |
 |---|---|---|---|---|

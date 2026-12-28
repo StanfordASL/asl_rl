@@ -79,10 +79,15 @@ class ModelBasedEnvironment(Environment):
         raise NotImplementedError
 
     def model_step(
-        self, snapshot: Snapshot, action: jax.Array, physics: FloatingBase
-    ) -> tuple[Snapshot, jax.Array, jax.Array]:
-        # The next snapshot, reward and termination probability (a smooth version of
-        # env.step's termination), given the action and the predicted next physics
+        self,
+        key: jax.Array,
+        snapshot: Snapshot,
+        action: jax.Array,
+        physics: FloatingBase,
+    ) -> tuple[Observation, Snapshot, jax.Array, jax.Array]:
+        # The next observation, snapshot, reward and termination probability (a smooth
+        # version of env.step's termination), given the action and the predicted next
+        # physics
         raise NotImplementedError
 
     def mirrors(self) -> tuple[Observation, Mirror, Mirror]:
@@ -529,12 +534,6 @@ class SuperMimicRunner:
         normalize = training.normalizer.normalize
         batch_size = start.context.shape[0]
 
-        def observe(key, snapshot):
-            obs = jax.vmap(env.model_observation)(
-                jax.random.split(key, batch_size), snapshot
-            )
-            return normalize(obs)
-
         def step(carry, key):
             snapshot, norm_obs = carry
             action = self.actor.apply({"params": actor_params}, norm_obs.actor)
@@ -545,16 +544,26 @@ class SuperMimicRunner:
                 action,
                 snapshot.context,
             )
-            next_snapshot, reward, termination = jax.vmap(env.model_step)(
-                snapshot, action, physics
+            next_obs, next_snapshot, reward, termination = jax.vmap(env.model_step)(
+                jax.random.split(key, batch_size), snapshot, action, physics
             )
-            next_obs = observe(key, next_snapshot)
-            return (next_snapshot, next_obs), (norm_obs.critic, reward, termination)
+            return (next_snapshot, normalize(next_obs)), (
+                norm_obs.critic,
+                reward,
+                termination,
+            )
 
         first_key, key = jax.random.split(key)
-        carry = (start, observe(first_key, start))
+        obs = jax.vmap(env.model_observation)(
+            jax.random.split(first_key, batch_size), start
+        )
+        # Checkpointing the step recomputes its intermediate values in the backward
+        # pass, rather than storing them: much faster, as storing them takes many
+        # small GPU kernels
         (_, last_obs), (critic_obs, rewards, terminations) = jax.lax.scan(
-            step, carry, jax.random.split(key, cfg.horizon)
+            jax.checkpoint(step),
+            (start, normalize(obs)),
+            jax.random.split(key, cfg.horizon),
         )
         return critic_obs, last_obs.critic, rewards, terminations
 
