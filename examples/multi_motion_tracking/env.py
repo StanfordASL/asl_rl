@@ -79,6 +79,7 @@ class TrackingConfig:
     adaptive_kernel_size: int = 3
     adaptive_kernel_decay: float = 0.8
     adaptive_ema_alpha: float = 0.001
+    adaptive_max_ratio: float = 100.0
 
     # Actuation delay: the PD target follows the previous action for this many
     # physics substeps (sampled per episode). Off by default, as in BeyondMimic; try
@@ -181,6 +182,7 @@ class TrackingEnv(ModelBasedEnvironment):
             kernel_decay=cfg.adaptive_kernel_decay,
             uniform_ratio=cfg.adaptive_uniform_ratio,
             ema_alpha=cfg.adaptive_ema_alpha,
+            max_ratio=cfg.adaptive_max_ratio,
             pool_axis=ENV_AXIS,
         )
 

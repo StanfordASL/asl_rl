@@ -25,6 +25,9 @@ class AdaptiveSampler:
     """EMA smoothing factor for failure rate updates over time"""
     pool_axis: str | None = None
     """vmap axis to pool failure counts, typically asl_rl.ENV_AXIS. None: keep per-env stats"""
+    max_ratio: float = float("inf")
+    """Cap on a bin's failure-driven probability, as a multiple of uniform, so that a
+    few hard bins don't take all of the failure-driven starts"""
 
     def init(self) -> jax.Array:
         """Zero failure statistics: sampling starts uniform"""
@@ -45,6 +48,9 @@ class AdaptiveSampler:
         total = smoothed.sum()
         uniform = jnp.full(self.num_bins, 1.0 / self.num_bins)
         adaptive = jnp.where(total > 0.0, smoothed / jnp.maximum(total, 1e-12), uniform)
+        # The share above the cap goes to uniform sampling
+        capped = jnp.minimum(adaptive, self.max_ratio / self.num_bins)
+        adaptive = capped + (1.0 - capped.sum()) * uniform
         return (1.0 - self.uniform_ratio) * adaptive + self.uniform_ratio * uniform
 
     def metrics(self, failure_ema: jax.Array) -> dict[str, jax.Array]:

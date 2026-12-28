@@ -72,6 +72,17 @@ To evaluate, we play each clip in full from its first frame (8 times each, as th
 | Failed held-out clips (of 427) | 17.0 | 16.5 | 14.8 | 17.8 | 14.0 |
 | Body position error, held-out | 2.7 cm | 2.5 cm | 2.5 cm | 2.3 cm | 2.4 cm |
 
+**Training on BONES-SEED.** On 4000 BONES-SEED clips (8.2 hours of motion: originals only, as the policy is symmetric, sampled from those used by MimicNow, without the 427 held-out clips), the policy fails 7.0 of the held-out clips after 20000 iterations (51 minutes), and 4.0 after 70000 (181 minutes), with a body position error of 2.3 and 2.0 cm. It fails most of the long LAFAN1 clips (about 30 of 40, as one fall in 2 to 4.5 minutes fails a clip), mostly falling, jumping and fighting motions that BONES-SEED has few of.
+
+With this many clips, the failure-driven sampling put about 9% of all episodes in a single 1 s bin. Capping each bin at 100 times its uniform probability (`adaptive_max_ratio`, as XMimic limits the share of each motion), with the rest sampled uniformly, reached by 20000 iterations the tracking of 70000 iterations without the cap:
+
+| After 20000 iterations (seed 43) | Failed held-out clips (of 427) | Return | Body position error | With pushes: failed, body position error |
+|---|---|---|---|---|
+| This example | 5.0 | 0.947 | 2.0 cm | 6.3, 2.4 cm |
+| Without the cap | 7.0 | 0.931 | 2.3 cm | 8.3, 2.6 cm |
+
+(With pushes: random base velocity changes of up to 0.5 m/s every 1 to 3 s.)
+
 Earlier ablations, with Adam and no symmetry, at 30000 iterations (where noted, we also average the 26000, 28000 and 30000 checkpoints):
 
 | | Failed clips (of 40) | Training time |
