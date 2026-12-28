@@ -21,7 +21,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--motion-files", type=str, nargs="+", required=True)
     parser.add_argument("--checkpoint", type=str, help="Resume from this checkpoint")
-    parser.add_argument("--iterations", type=int, default=30000)
+    parser.add_argument("--iterations", type=int, default=10000)
     parser.add_argument("--num-envs", type=int, default=4096, help="Total, all GPUs")
     parser.add_argument("--num-gpus", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
@@ -29,7 +29,10 @@ def main():
     args = parser.parse_args()
 
     cfg = SuperMimicConfig(
-        num_envs=args.num_envs, seed=args.seed, num_devices=args.num_gpus
+        num_envs=args.num_envs,
+        seed=args.seed,
+        num_devices=args.num_gpus,
+        symmetric=True,
     )
     env_cfg = TrackingConfig(motion_files=tuple(args.motion_files))
     env = TrackingEnv(env_cfg, num_envs_per_device=cfg.num_envs_per_device)

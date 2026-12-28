@@ -36,6 +36,7 @@ from flax.training.train_state import TrainState
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
+from asl_rl import symmetry
 from asl_rl.env import (
     DEVICE_AXIS,
     ENV_AXIS,
@@ -48,6 +49,7 @@ from asl_rl.extras.world_model import FloatingBase, WorldModel
 from asl_rl.model import MLP
 from asl_rl.normalizer import Normalizer
 from asl_rl.runner import EpisodeStats
+from asl_rl.symmetry import Mirror
 from asl_rl.utils import replicate_attrs, tree_to_float32
 
 
@@ -83,6 +85,11 @@ class ModelBasedEnvironment(Environment):
         # env.step's termination), given the action and the predicted next physics
         raise NotImplementedError
 
+    def mirrors(self) -> tuple[Observation, Mirror, Mirror]:
+        # Only for symmetric training: the left-right mirror maps of the observations
+        # (an Observation of Mirrors), actions, and snapshot context
+        raise NotImplementedError
+
 
 @dataclass(frozen=True)
 class SuperMimicConfig:
@@ -114,6 +121,9 @@ class SuperMimicConfig:
     batch_size: int = 2048
     """Imagined rollouts per policy update, across all devices"""
     max_grad_norm: float = 1.0
+    symmetric: bool = False
+    """Keep the actor, critic and world model exactly left-right equivariant (see
+    asl_rl/symmetry.py). Needs env.mirrors()"""
     gamma: float = 0.99
     lam: float = 0.95
     """GAE lambda, for the critic's targets"""
@@ -297,24 +307,50 @@ class SuperMimicRunner:
         wm_params, wm_normalizer = world_model.init(
             wm_key, snapshot.physics, action, snapshot.context
         )
-        policy_tx = _adam(cfg.learning_rate, cfg.max_grad_norm, b2=0.95)
+        # (input, output) mirror maps of each network, for symmetric training
+        self.mirrors = None
+        if cfg.symmetric:
+            obs_mirror, action_mirror, context_mirror = env.mirrors()
+            self.mirrors = {
+                "actor": (obs_mirror.actor, action_mirror),
+                "critic": (obs_mirror.critic, Mirror.identity(1)),
+                "world_model": world_model.mirrors(action_mirror, context_mirror),
+            }
+            actor_params = symmetry.project(
+                actor_params, *self.mirrors["actor"], init=True
+            )
+            wm_params = symmetry.project(
+                wm_params, *self.mirrors["world_model"], init=True
+            )
+        critic_params = critic.init(critic_key, obs.critic)["params"]
+        if cfg.symmetric:
+            critic_params = symmetry.project(
+                critic_params, *self.mirrors["critic"], init=True
+            )
+
+        policy_tx = _muon(cfg.learning_rate, cfg.max_grad_norm, b2=0.95)
+        wm_tx = _muon(cfg.wm_learning_rate, cfg.max_grad_norm)
         self.training = TrainingState(
             # Skip any update with a non-finite gradient (a rare exploding rollout)
             actor=TrainState.create(
                 apply_fn=actor.apply,
                 params=actor_params,
-                tx=optax.apply_if_finite(policy_tx, max_consecutive_errors=100),
+                tx=optax.apply_if_finite(
+                    self._tied("actor", policy_tx), max_consecutive_errors=100
+                ),
             ),
             actor_ema=actor_params,
             critic=TrainState.create(
                 apply_fn=critic.apply,
-                params=critic.init(critic_key, obs.critic)["params"],
-                tx=_adam(cfg.critic_learning_rate, cfg.max_grad_norm),
+                params=critic_params,
+                tx=self._tied(
+                    "critic", _adam(cfg.critic_learning_rate, cfg.max_grad_norm)
+                ),
             ),
             world_model=TrainState.create(
                 apply_fn=world_model.net.apply,
                 params=wm_params,
-                tx=_adam(cfg.wm_learning_rate, cfg.max_grad_norm),
+                tx=self._tied("world_model", wm_tx),
             ),
             normalizer=Normalizer.create(
                 obs, enabled=cfg.obs_normalization, mask=env.obs_normalization_mask
@@ -330,6 +366,12 @@ class SuperMimicRunner:
         }
 
     # Vectorized env #
+
+    def _tied(self, name: str, tx):
+        """The optimizer, keeping the params tied if training is symmetric"""
+        if self.mirrors is None:
+            return tx
+        return optax.chain(symmetry.project_gradients(*self.mirrors[name]), tx)
 
     def _reset(self, keys: jax.Array, ctx=None):
         obs, state = jax.vmap(self.env.reset, in_axes=(0, None), axis_name=ENV_AXIS)(
@@ -391,6 +433,11 @@ class SuperMimicRunner:
             step, carry, jax.random.split(key, num_steps)
         )
         normalizer = training.normalizer.update(rollout[0])
+        if self.mirrors is not None:
+            normalizer = symmetry.symmetrize_normalizer(
+                normalizer,
+                Observation(self.mirrors["actor"][0], self.mirrors["critic"][0]),
+            )
         new_state = runner_state._replace(
             training=training._replace(normalizer=normalizer),
             env_state=env_state,
@@ -446,6 +493,12 @@ class SuperMimicRunner:
                 actions[first, 0],
                 contexts[first, 0],
             )
+            if self.mirrors is not None:
+                wm_in, wm_out = self.mirrors["world_model"]
+                wm_normalizer = symmetry.symmetrize_normalizer(
+                    wm_normalizer,
+                    {"input": wm_in, "target": wm_out, "increment": wm_out},
+                )
 
             def loss_fn(params):
                 return wm.loss(
@@ -708,6 +761,33 @@ class SuperMimicRunner:
 def _adam(learning_rate: float, max_grad_norm: float, b2: float = 0.999):
     return optax.chain(
         optax.clip_by_global_norm(max_grad_norm), optax.adam(learning_rate, b2=b2)
+    )
+
+
+def _muon(learning_rate: float, max_grad_norm: float, b2: float = 0.999):
+    """Muon on the hidden layers' weight matrices, Adam on the rest (as XMimic)"""
+
+    def dims(params):
+        num_dense = sum(k.startswith("Dense_") for k in params)
+        hidden = {f"Dense_{i}" for i in range(1, num_dense - 1)}
+        return {
+            name: jax.tree.map(lambda _: None, layer)
+            | (
+                {"kernel": optax.contrib.MuonDimensionNumbers()}
+                if name in hidden
+                else {}
+            )
+            for name, layer in params.items()
+        }
+
+    return optax.chain(
+        optax.clip_by_global_norm(max_grad_norm),
+        optax.contrib.muon(
+            learning_rate,
+            adam_b2=b2,
+            consistent_rms=0.2,
+            muon_weight_dimension_numbers=dims,
+        ),
     )
 
 

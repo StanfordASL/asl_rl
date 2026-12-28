@@ -22,6 +22,7 @@ from flax.linen.initializers import zeros
 
 from asl_rl.extras import math_utils as mu
 from asl_rl.normalizer import NORMALIZATION_EPS, Normalizer
+from asl_rl.symmetry import PSEUDOVECTOR, VECTOR, Mirror
 
 # Lower bounds on the scale of each error (position, rotation, linear and angular
 # velocity, joint position, joint velocity), so that dims that barely change in the
@@ -213,6 +214,24 @@ class WorldModel:
         )
         error = jnp.mean(jnp.square(increments(true, predicted) / scale), axis=-1)
         return jnp.sum(error * valid) / jnp.maximum(jnp.sum(valid), 1.0)
+
+    def mirrors(self, joints: Mirror, context: Mirror) -> tuple[Mirror, Mirror]:
+        """The network's input and output mirror maps (for symmetric training), from
+        those of the joints (and actions) and the context"""
+        inputs = Mirror.concat(
+            Mirror.identity(1),
+            VECTOR,
+            VECTOR,
+            PSEUDOVECTOR,
+            joints,
+            joints,
+            joints,
+            context,
+        )
+        outputs = Mirror.concat(
+            VECTOR, PSEUDOVECTOR, VECTOR, PSEUDOVECTOR, joints, joints
+        )
+        return inputs, outputs
 
     def update_normalizer(self, normalizer, state, next_state, action, context):
         """Running statistics of the inputs and targets, from a batch of transitions"""
