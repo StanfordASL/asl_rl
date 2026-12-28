@@ -6,6 +6,7 @@ On top of the tracking example, this example adds:
 - **Many clips**: the clips are concatenated, and each episode starts somewhere in one clip, and ends with it
 - **Upcoming reference frames**: the next 10 reference frames (anchor pose relative to the current reference heading, and joint positions) are added to the observations, so the policy knows which way the motion is going
 - **Model-based training**: the env implements the extra methods needed by `asl_rl/extras/supermimic.py`
+- **Left-right symmetry**: the env also gives the mirror maps of its observations, actions and sim parameters, so the actor, critic and world model can be kept exactly symmetric (see below)
 
 ## SuperMimic
 
@@ -30,21 +31,26 @@ python examples/multi_motion_tracking/train.py --motion-files \
     $(sed "s|.*|<YOUR_FRAX_DIRECTORY>/data/lafan1_frax/&.npz|" examples/multi_motion_tracking/lafan1_40_clips.txt)
 ```
 
-To evaluate, we play each clip in full from its first frame (8 times each, as the simulator isn't bit-deterministic), and count a clip as failed if any training termination triggers. On a single RTX 4090 (about 45 minutes per 10000 iterations):
+To evaluate, we play each clip in full from its first frame (8 times each, as the simulator isn't bit-deterministic), and count a clip as failed if any training termination triggers. We also evaluate on 427 BONES-SEED clips that the policy never trains on (sampled across its categories, from the clips used by MimicNow, 4 times each), to see how well the policy generalizes to new motions. On a single RTX 4090, after 10000 iterations (51 minutes):
 
-| (deterministic policy, nominal sim) | Failed clips (of 40) | Body position error |
-|---|---|---|
-| 10000 iterations | 3.6 | 3.6 cm |
-| 20000 iterations | 4.0 | 3.3 cm |
-| 30000 iterations | 0.9 | 3.2 cm |
+| (deterministic policy, nominal sim) | Failed clips (of 40) | Body position error | Failed held-out clips (of 427) | Body position error |
+|---|---|---|---|---|
+| This example | 1.4 | 3.0 cm | 22.0 | 3.2 cm |
+| Adam rather than Muon, no symmetry | 3.6 | 3.6 cm | | |
+| Adam, no symmetry, 30000 iterations (133 min) | 0.9 | 3.2 cm | 33.8 | 3.3 cm |
+| No symmetry | 3.0 | 3.1 cm | 24.3 | 3.5 cm |
 
-At 30000 iterations, with the training domain randomization turned on, about 3.5 clips fail, and with random pushes (see below), 4-5.
+(The failed clips vary by about ±1.5 of 40 between seeds and checkpoints, so smaller differences are noise.)
 
-Ablations at 30000 iterations (the failed clips vary by about ±1.5 between seeds and checkpoints, so smaller differences are noise; where noted, we also average the 26000, 28000 and 30000 checkpoints):
+- **Muon**: the hidden layers of the actor and world model are trained with [Muon](https://kellerjordan.github.io/posts/muon/) (`optax.contrib.muon`), as in XMimic, rather than Adam. This is the biggest single speedup: the return Adam reaches at about 27000 iterations, Muon reaches by about 5000. Using Muon only for the actor gives most of this, and trains about 12% faster
+- **Symmetry**: with `symmetric=True`, the actor, critic and world model are kept exactly left-right equivariant (see [`asl_rl/symmetry.py`](../../asl_rl/symmetry.py)), as in XMimic: the weights are tied in mirrored pairs at initialization, the gradients are projected onto the tied weights, and the observation normalizers are symmetrized. This costs no training time, and learns faster early on (5 rather than 15 failed clips after 2000 iterations)
+- **Clipping the state gradients**: XMimic also clips each imagined rollout's gradient at each step, to a multiple of the batch's RMS. On top of the above, this gave noticeably lower tracking errors (2.5 rather than 3.0 cm, and 2.7 rather than 3.2 cm on the held-out clips), but no fewer failures (24.5 of the held-out clips), so we left it out
+
+Earlier ablations, with Adam and no symmetry, at 30000 iterations (where noted, we also average the 26000, 28000 and 30000 checkpoints):
 
 | | Failed clips (of 40) | Training time |
 |---|---|---|
-| This example | 0.9 (1.5 averaged over checkpoints) | 133 min |
+| 2048-1024-512-256 actor, 2048-wide world model | 0.9 (1.5 averaged over checkpoints) | 133 min |
 | 1024-512-256 actor | 1.1 (2 seeds; 1.9 averaged over checkpoints) | 121 min |
 | 1024-wide world model | 2.6 (3 seeds) | 91 min |
 | 512-wide world model | 5.4 | 82 min |

@@ -16,6 +16,7 @@ from motion import Motion
 from mujoco import mjx
 
 from asl_rl import ENV_AXIS, Observation
+from asl_rl import symmetry as sym
 from asl_rl.extras import math_utils as mu
 from asl_rl.extras.supermimic import ModelBasedEnvironment, Snapshot
 from asl_rl.extras.world_model import FloatingBase
@@ -157,6 +158,7 @@ class TrackingEnv(ModelBasedEnvironment):
         self.nu = model.nu
 
         self.default_pose = jnp.array(model.keyframe("home").qpos[7:])
+        self.joint_mirror = sym.joint_mirror(model)
         self.action_scale = jnp.array(g1.ACTION_SCALE)
         self.soft_lowers, self.soft_uppers = soft_joint_limits(
             model, cfg.soft_joint_pos_limit_factor
@@ -332,6 +334,40 @@ class TrackingEnv(ModelBasedEnvironment):
             ),
             task=ModelTask(self._frame(state), state.last_act, dr.encoder_bias),
         )
+
+    def mirrors(self) -> tuple[Observation, sym.Mirror, sym.Mirror]:
+        # Left-right mirror maps, matching the layouts of _get_obs and model_snapshot
+        joints, one = self.joint_mirror, sym.Mirror.identity(1)
+        future = sym.Mirror.concat(sym.VECTOR, sym.ROTATION_6D, joints)
+        future = future.repeat(self.cfg.future_frames)
+        actor = sym.Mirror.concat(
+            joints,  # reference joint pos, vel
+            joints,
+            sym.ROTATION_6D,  # anchor orientation
+            sym.PSEUDOVECTOR,  # angular velocity
+            joints,  # joint pos, vel, last action
+            joints,
+            joints,
+            future,
+        )
+        bodies = g1.TRACKED_BODY_NAMES
+        critic = sym.Mirror.concat(
+            joints,
+            joints,
+            sym.VECTOR,  # anchor position, orientation
+            sym.ROTATION_6D,
+            sym.body_mirror(bodies, sym.VECTOR),  # body positions, orientations
+            sym.body_mirror(bodies, sym.ROTATION_6D),
+            sym.VECTOR,  # linear, angular velocity
+            sym.PSEUDOVECTOR,
+            joints,
+            joints,
+            joints,
+            future,
+        )
+        # COM offset, foot friction, encoder bias, action delay
+        context = sym.Mirror.concat(sym.VECTOR, one, joints, one)
+        return Observation(actor=actor, critic=critic), joints, context
 
     def model_observation(self, key: jax.Array, snapshot: Snapshot) -> Observation:
         task = snapshot.task
