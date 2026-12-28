@@ -33,16 +33,21 @@ def main():
         seed=args.seed,
         num_devices=args.num_gpus,
         symmetric=True,
+        wm_learning_rate=1e-3,
     )
     env_cfg = TrackingConfig(motion_files=tuple(args.motion_files))
     env = TrackingEnv(env_cfg, num_envs_per_device=cfg.num_envs_per_device)
-    # The actor and world model are wider than the single-clip defaults: slower, but
-    # fewer failed clips at convergence
-    actor = MLP(env.action_dim, (2048, 1024, 512, 256), "elu", output_init_scale=0.01)
-    critic = MLP(1, (512, 256, 128), "elu", output_init_scale=1.0)
-    world_model = WorldModel(
-        env.action_dim, env_cfg.ctrl_dt, env.n_substeps, hidden_dims=(2048, 2048, 2048)
+    # The actor is wider than the single-clip default: slower, but fewer failed clips
+    # at convergence. bfloat16 matmuls (as the world model's) are about 10% faster
+    actor = MLP(
+        env.action_dim,
+        (2048, 1024, 512, 256),
+        "elu",
+        output_init_scale=0.01,
+        dtype="bfloat16",
     )
+    critic = MLP(1, (512, 256, 128), "elu", output_init_scale=1.0, dtype="bfloat16")
+    world_model = WorldModel(env.action_dim, env_cfg.ctrl_dt, env.n_substeps)
 
     # We'll use wandb for this example, as training takes a while
     run_name = f"{len(args.motion_files)}clips-supermimic"

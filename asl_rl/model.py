@@ -15,6 +15,7 @@ class MLP(nn.Module):
     hidden_dims: Sequence[int]
     activation: str
     output_init_scale: float  # usually 0.01 for actor and 1.0 for critic
+    dtype: str = "float32"  # of the matmuls, e.g. "bfloat16" (params, output: float32)
 
     @nn.compact
     def __call__(self, x: jax.Array) -> jax.Array:
@@ -23,14 +24,19 @@ class MLP(nn.Module):
         act_fn = _ACTIVATIONS[self.activation]
         for dim in self.hidden_dims:
             x = nn.Dense(
-                dim, kernel_init=orthogonal(jnp.sqrt(2)), bias_init=constant(0.0)
+                dim,
+                kernel_init=orthogonal(jnp.sqrt(2)),
+                bias_init=constant(0.0),
+                dtype=self.dtype,
             )(x)
             x = act_fn(x)
-        return nn.Dense(
+        x = nn.Dense(
             self.out_dim,
             kernel_init=orthogonal(self.output_init_scale),
             bias_init=constant(0.0),
+            dtype=self.dtype,
         )(x)
+        return x.astype(jnp.float32)
 
     def to_dict(self) -> dict[str, Any]:
         # Save attributes via flax's handling of modules as dataclasses,

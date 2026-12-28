@@ -32,7 +32,7 @@ python examples/multi_motion_tracking/train.py --motion-files \
     $(sed "s|.*|<YOUR_FRAX_DIRECTORY>/data/lafan1_frax/&.npz|" examples/multi_motion_tracking/lafan1_40_clips.txt)
 ```
 
-To evaluate, we play each clip in full from its first frame (8 times each, as the simulator isn't bit-deterministic), and count a clip as failed if any training termination triggers. We also evaluate on 427 BONES-SEED clips that the policy never trains on (sampled across its categories, from the clips used by MimicNow, 4 times each), to see how well the policy generalizes to new motions. On a single RTX 4090, after 10000 iterations (about 42 minutes; the results below were measured with the torso anchor):
+To evaluate, we play each clip in full from its first frame (8 times each, as the simulator isn't bit-deterministic), and count a clip as failed if any training termination triggers. We also evaluate on 427 BONES-SEED clips that the policy never trains on (sampled across its categories, from the clips used by MimicNow, 4 times each), to see how well the policy generalizes to new motions. On a single RTX 4090, after 10000 iterations (measured with the torso anchor, a 2048-wide world model and float32 actor, which took 51 minutes; see below for the faster defaults):
 
 | (deterministic policy, nominal sim) | Failed clips (of 40) | Body position error | Failed held-out clips (of 427) | Body position error |
 |---|---|---|---|---|
@@ -46,6 +46,19 @@ To evaluate, we play each clip in full from its first frame (8 times each, as th
 - **Muon**: the hidden layers of the actor and world model are trained with [Muon](https://kellerjordan.github.io/posts/muon/) (`optax.contrib.muon`), as in XMimic, rather than Adam. This is the biggest single speedup: the return Adam reaches at about 27000 iterations, Muon reaches by about 5000. Using Muon only for the actor gives most of this, and trains about 12% faster
 - **Symmetry**: with `symmetric=True`, the actor, critic and world model are kept exactly left-right equivariant (see [`asl_rl/symmetry.py`](../../asl_rl/symmetry.py)), as in XMimic: the weights are tied in mirrored pairs at initialization, the gradients are projected onto the tied weights, and the observation normalizers are symmetrized. This costs no training time, and learns faster early on (5 rather than 15 failed clips after 2000 iterations)
 - **Clipping the state gradients**: XMimic also clips each imagined rollout's gradient at each step, to a multiple of the batch's RMS. On top of the above, this gave noticeably lower tracking errors (2.5 rather than 3.0 cm, and 2.7 rather than 3.2 cm on the held-out clips), but no fewer failures (24.5 of the held-out clips), so we left it out
+
+**Faster training.** This example now trains at about 56000 env steps per second (5000 iterations in about 12 minutes), rather than 27500, with the same results. On 5000-iteration runs (evaluated every 500 iterations, 4 times per clip):
+
+| At 3000 / 4000 / 5000 iterations | Failed clips (of 40) | Body position error | Env steps per second |
+|---|---|---|---|
+| This example (seed 43) | 3.0 / 2.3 / 1.5 | 3.1 / 3.1 / 3.1 cm | 56500 |
+| 2048-wide world model, float32 actor and critic | 3.3 / 2.0 / 3.0 | 3.0 / 3.0 / 3.0 cm | 33400 |
+| 1024-wide world model at the default learning rate (4e-4) | 7.8 / 5.8 / 6.8 | 3.1 / 3.1 / 3.4 cm | 49000 |
+
+- **A smaller world model, with a higher learning rate (1e-3)**: a 1024-wide world model is 4 times cheaper than a 2048-wide one. At the default learning rate it learns too slowly, and falls behind; at 1e-3 it does as well (2e-3 was no better)
+- **bfloat16 matmuls in the actor and critic** (`MLP(..., dtype="bfloat16")`, as the world model already does): about 10% faster, with the same results, also when the trained actor is run in float32
+- **Checkpointing the imagined steps** (see above), and computing the kinematics of each predicted state once: about 18% faster
+- Things that didn't work: 3 rather than 5 Newton-Schulz steps in Muon (6% faster, but worse tracking), and disabling self-collisions, as XMimic does on LAFAN1 (the world model predicts self-collisions poorly, and without them a 1024-wide world model does fine at the default learning rate, but the policy then fails 18 of 40 clips when they're simulated)
 
 Earlier ablations, with Adam and no symmetry, at 30000 iterations (where noted, we also average the 26000, 28000 and 30000 checkpoints):
 
