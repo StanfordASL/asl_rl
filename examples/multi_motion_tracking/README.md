@@ -51,14 +51,26 @@ To evaluate, we play each clip in full from its first frame (8 times each, as th
 
 | At 3000 / 4000 / 5000 iterations | Failed clips (of 40) | Body position error | Env steps per second |
 |---|---|---|---|
-| This example (seed 43) | 3.0 / 2.3 / 1.5 | 3.1 / 3.1 / 3.1 cm | 56500 |
+| This example (seed 43) | 1.5 / 2.8 / 1.0 | 3.1 / 2.9 / 2.9 cm | 56500 |
+| 10% rather than 50% uniform start frames | 3.0 / 2.3 / 1.5 | 3.1 / 3.1 / 3.1 cm | 56500 |
+| Fully uniform start frames | 4.0 / 5.5 / 3.8 | 3.0 / 2.8 / 2.7 cm | 56500 |
 | 2048-wide world model, float32 actor and critic | 3.3 / 2.0 / 3.0 | 3.0 / 3.0 / 3.0 cm | 33400 |
 | 1024-wide world model at the default learning rate (4e-4) | 7.8 / 5.8 / 6.8 | 3.1 / 3.1 / 3.4 cm | 49000 |
 
 - **A smaller world model, with a higher learning rate (1e-3)**: a 1024-wide world model is 4 times cheaper than a 2048-wide one. At the default learning rate it learns too slowly, and falls behind; at 1e-3 it does as well (2e-3 was no better)
 - **bfloat16 matmuls in the actor and critic** (`MLP(..., dtype="bfloat16")`, as the world model already does): about 10% faster, with the same results, also when the trained actor is run in float32
 - **Checkpointing the imagined steps** (see above), and computing the kinematics of each predicted state once: about 18% faster
+- **Half the start frames sampled uniformly** (`adaptive_uniform_ratio=0.5`, as XMimic), rather than 10%: higher returns and lower tracking errors, with about as few failures. Fully uniform sampling tracks best, but fails more clips
 - Things that didn't work: 3 rather than 5 Newton-Schulz steps in Muon (6% faster, but worse tracking), and disabling self-collisions, as XMimic does on LAFAN1 (the world model predicts self-collisions poorly, and without them a 1024-wide world model does fine at the default learning rate, but the policy then fails 18 of 40 clips when they're simulated)
+
+**Longer training.** Trained for 70000 iterations (171 minutes), this example tracks all 40 clips from about 20000 iterations (50 minutes) on, and its body position error levels off at about 2.3 cm by 40000. On the held-out clips, it fails 14 to 18 of 427 throughout (from 17 at 5000 iterations), with the body position error falling from 2.7 to about 2.3 cm: training longer on the same clips mostly improves precision, not generalization.
+
+| (4 times per clip) | 5000 | 10000 | 20000 | 40000 | 70000 |
+|---|---|---|---|---|---|
+| Failed clips (of 40) | 0.5 | 0.5 | 0 | 0 | 0 |
+| Body position error | 2.9 cm | 2.6 cm | 2.5 cm | 2.3 cm | 2.3 cm |
+| Failed held-out clips (of 427) | 17.0 | 16.5 | 14.8 | 17.8 | 14.0 |
+| Body position error, held-out | 2.7 cm | 2.5 cm | 2.5 cm | 2.3 cm | 2.4 cm |
 
 Earlier ablations, with Adam and no symmetry, at 30000 iterations (where noted, we also average the 26000, 28000 and 30000 checkpoints):
 
