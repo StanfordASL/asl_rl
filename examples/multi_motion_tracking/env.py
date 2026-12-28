@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import mujoco
 import numpy as np
+import reference_starts as rs
 from adaptive_sampling import AdaptiveSampler
 from flax import struct
 from motion import Motion
@@ -80,6 +81,10 @@ class TrackingConfig:
     adaptive_kernel_decay: float = 0.8
     adaptive_ema_alpha: float = 0.001
     adaptive_max_ratio: float = 100.0
+    # Shares of start frames before risky moments, and spread over postures, both
+    # found from the reference alone (see reference_starts). 0 to turn off
+    risky_start_ratio: float = 0.2
+    posture_start_ratio: float = 0.1
 
     # Actuation delay: the PD target follows the previous action for this many
     # physics substeps (sampled per episode). Off by default, as in BeyondMimic; try
@@ -175,6 +180,10 @@ class TrackingEnv(ModelBasedEnvironment):
         self.motion, self.clip_end = Motion.load_clips(
             cfg.motion_files, model, self.body_ids
         )
+        prior_ratio = cfg.risky_start_ratio + cfg.posture_start_ratio
+        prior_cdf = None
+        if prior_ratio > 0:
+            prior_cdf = rs.start_cdf(self._start_prior(model))
         self.sampler = AdaptiveSampler(
             num_frames=self.motion.num_frames,
             num_bins=self.motion.num_frames // round(1 / cfg.ctrl_dt) + 1,
@@ -184,7 +193,28 @@ class TrackingEnv(ModelBasedEnvironment):
             ema_alpha=cfg.adaptive_ema_alpha,
             max_ratio=cfg.adaptive_max_ratio,
             pool_axis=ENV_AXIS,
+            prior_cdf=prior_cdf,
+            prior_ratio=prior_ratio,
         )
+
+    def _start_prior(self, model: mujoco.MjModel) -> np.ndarray:
+        """Start-frame probabilities before risky moments and over postures"""
+        cfg, names = self.cfg, g1.TRACKED_BODY_NAMES
+        clip_id = np.searchsorted(np.unique(self.clip_end), np.asarray(self.clip_end))
+        pelvis = names.index("pelvis")
+        clearance = rs.clearances(
+            model,
+            self.motion,
+            self.body_ids,
+            names.index("left_ankle_roll_link"),
+            names.index("right_ankle_roll_link"),
+            # These sit just above the ankles, so they're part of the feet here
+            exclude=[model.geom(n).id for n in g1.ANKLE_BRACE_GEOM_NAMES],
+        )
+        moments = rs.risky_moments(self.motion, clearance, clip_id, pelvis)
+        return cfg.risky_start_ratio * rs.before_risky_moments(
+            moments, clip_id
+        ) + cfg.posture_start_ratio * rs.rare_postures(self.motion, clip_id, pelvis)
 
     @property
     def action_dim(self) -> int:

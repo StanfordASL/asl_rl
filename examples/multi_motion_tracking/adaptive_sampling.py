@@ -7,9 +7,10 @@ from dataclasses import dataclass
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 
-@dataclass(frozen=True)
+@dataclass
 class AdaptiveSampler:
     num_frames: int
     """Number of frames in the reference motion"""
@@ -25,6 +26,11 @@ class AdaptiveSampler:
     """EMA smoothing factor for failure rate updates over time"""
     pool_axis: str | None = None
     """vmap axis to pool failure counts, typically asl_rl.ENV_AXIS. None: keep per-env stats"""
+    prior_cdf: jax.Array | None = None
+    """Optional fixed start-frame distribution (cumulative, over frames), e.g. from
+    reference_starts"""
+    prior_ratio: float = 0.0
+    """Share of start frames drawn from prior_cdf. The others follow uniform_ratio"""
     max_ratio: float = float("inf")
     """Cap on a bin's failure-driven probability, as a multiple of uniform, so that a
     few hard bins don't take all of the failure-driven starts"""
@@ -62,15 +68,21 @@ class AdaptiveSampler:
 
     def sample(self, failure_ema: jax.Array, key: jax.Array) -> jax.Array:
         """Sample an episode start frame index"""
-        bin_key, offset_key = jax.random.split(key)
+        bin_key, offset_key, prior_key, choice_key = jax.random.split(key, 4)
         # Draw bins from probabilities (based on relative difficulty of each bin)
         bin_idx = jax.random.categorical(
             bin_key, jnp.log(self.probabilities(failure_ema))
         )
         # Draw frame uniformly from that bin
         offset = jax.random.uniform(offset_key)
-        frame = (bin_idx + offset) / self.num_bins * (self.num_frames - 1)
-        return frame.astype(jnp.int32)
+        frame = ((bin_idx + offset) / self.num_bins * (self.num_frames - 1)).astype(
+            jnp.int32
+        )
+        if self.prior_cdf is None:
+            return frame
+        prior_frame = _search(self.prior_cdf, jax.random.uniform(prior_key))
+        use_prior = jax.random.uniform(choice_key) < self.prior_ratio
+        return jnp.where(use_prior, prior_frame, frame).astype(jnp.int32)
 
     def update(
         self, failure_ema: jax.Array, frame: jax.Array, failed: jax.Array
@@ -81,3 +93,17 @@ class AdaptiveSampler:
             # Pool failure statistics across envs
             fail = jax.lax.psum(fail, self.pool_axis)
         return (1.0 - self.ema_alpha) * failure_ema + self.ema_alpha * fail
+
+
+def _search(cdf: jax.Array, u: jax.Array) -> jax.Array:
+    """First index with cdf >= u, by binary search (as jnp.searchsorted, which doesn't
+    support the runner's sharding of cdf)"""
+
+    def halve(_, bounds):
+        lo, hi = bounds
+        mid = (lo + hi) // 2
+        right = cdf[mid] < u
+        return jnp.where(right, mid + 1, lo), jnp.where(right, hi, mid)
+
+    steps = int(np.ceil(np.log2(len(cdf)))) + 1
+    return jax.lax.fori_loop(0, steps, halve, (0, len(cdf) - 1))[0]
