@@ -121,6 +121,10 @@ class SuperMimicConfig:
 
     # Policy
     learning_rate: float = 1e-3
+    lr_decay_iterations: int = 0
+    """Decay the policy's learning rate linearly over this many iterations (0: constant)"""
+    lr_final_ratio: float = 0.1
+    """The policy's final learning rate, as a fraction of learning_rate"""
     horizon: int = 32
     """Imagined steps per policy update"""
     batch_size: int = 2048
@@ -333,8 +337,16 @@ class SuperMimicRunner:
                 critic_params, *self.mirrors["critic"], init=True
             )
 
-        policy_tx = _muon(cfg.learning_rate, cfg.max_grad_norm, b2=0.95)
+        policy_lr = cfg.learning_rate
+        if cfg.lr_decay_iterations > 0:
+            policy_lr = optax.linear_schedule(
+                cfg.learning_rate,
+                cfg.lr_final_ratio * cfg.learning_rate,
+                cfg.lr_decay_iterations,
+            )
+        policy_tx = _muon(policy_lr, cfg.max_grad_norm, b2=0.95)
         wm_tx = _muon(cfg.wm_learning_rate, cfg.max_grad_norm)
+        critic_tx = _muon(cfg.critic_learning_rate, cfg.max_grad_norm)
         self.training = TrainingState(
             # Skip any update with a non-finite gradient (a rare exploding rollout)
             actor=TrainState.create(
@@ -348,9 +360,7 @@ class SuperMimicRunner:
             critic=TrainState.create(
                 apply_fn=critic.apply,
                 params=critic_params,
-                tx=self._tied(
-                    "critic", _adam(cfg.critic_learning_rate, cfg.max_grad_norm)
-                ),
+                tx=self._tied("critic", critic_tx),
             ),
             world_model=TrainState.create(
                 apply_fn=world_model.net.apply,
@@ -767,23 +777,17 @@ class SuperMimicRunner:
 # Helpers #
 
 
-def _adam(learning_rate: float, max_grad_norm: float, b2: float = 0.999):
-    return optax.chain(
-        optax.clip_by_global_norm(max_grad_norm), optax.adam(learning_rate, b2=b2)
-    )
-
-
-def _muon(learning_rate: float, max_grad_norm: float, b2: float = 0.999):
-    """Muon on the hidden layers' weight matrices, Adam on the rest (as XMimic)"""
+def _muon(
+    learning_rate: optax.ScalarOrSchedule, max_grad_norm: float, b2: float = 0.999
+):
+    """Muon on the weight matrices, Adam on the biases and LayerNorm parameters"""
 
     def dims(params):
-        num_dense = sum(k.startswith("Dense_") for k in params)
-        hidden = {f"Dense_{i}" for i in range(1, num_dense - 1)}
         return {
             name: jax.tree.map(lambda _: None, layer)
             | (
                 {"kernel": optax.contrib.MuonDimensionNumbers()}
-                if name in hidden
+                if "kernel" in layer
                 else {}
             )
             for name, layer in params.items()

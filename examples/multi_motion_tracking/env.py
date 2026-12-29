@@ -27,10 +27,10 @@ class TrackingConfig:
     motion_files: tuple[str, ...]
     """One or more reference clips (frax .npz)"""
 
-    # Timing (200 Hz physics, 50 Hz control, 10 s episodes)
+    # Timing (200 Hz physics, 50 Hz control, 5 s training episodes)
     ctrl_dt: float = 0.02
     sim_dt: float = 0.005
-    episode_length: int = 500
+    episode_length: int = 250
 
     # Upcoming reference frames in the observations, so the policy knows which way
     # each clip is going

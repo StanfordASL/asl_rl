@@ -34,6 +34,8 @@ def main():
         num_devices=args.num_gpus,
         symmetric=True,
         wm_learning_rate=1e-3,
+        # Decaying the policy's learning rate over the run tracks more precisely
+        lr_decay_iterations=args.iterations,
     )
     env_cfg = TrackingConfig(motion_files=tuple(args.motion_files))
     env = TrackingEnv(env_cfg, num_envs_per_device=cfg.num_envs_per_device)

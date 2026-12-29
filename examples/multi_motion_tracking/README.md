@@ -3,7 +3,7 @@
 This example trains a single policy to track many motions at once, using [SuperMimic](https://arxiv.org/abs/2610.28480) rather than PPO. The task itself (rewards, terminations, domain randomization, adaptive sampling) is the BeyondMimic task from the [tracking example](../tracking/README.md). Check that out first, including for how to retarget the LAFAN1 motions with `frax`.
 
 On top of the tracking example, this example adds:
-- **Many clips**: the clips are concatenated, and each episode starts somewhere in one clip, and ends with it
+- **Many clips**: the clips are concatenated, and each episode starts somewhere in one clip, and ends with it (or after 5 s)
 - **Upcoming reference frames**: the next 10 reference frames (anchor pose relative to the current reference heading, and joint positions) are added to the observations, so the policy knows which way the motion is going
 - **Model-based training**: the env implements the extra methods needed by `asl_rl/extras/supermimic.py`
 - **Pelvis anchor**: the reference is anchored to the pelvis rather than the torso (as in SuperMimic and XMimic). The pelvis is the root of the world model's state, and where the IMU is, so the anchor's reward and termination terms don't depend on the waist joints. In a short test, this gave slightly lower tracking errors (about 0.25 cm) and fewer failed clips early on
@@ -43,7 +43,7 @@ To evaluate, we play each clip in full from its first frame (8 times each, as th
 
 (The failed clips vary by about ±1.5 of 40 between seeds and checkpoints, so smaller differences are noise.)
 
-- **Muon**: the hidden layers of the actor and world model are trained with [Muon](https://kellerjordan.github.io/posts/muon/) (`optax.contrib.muon`), as in XMimic, rather than Adam. This is the biggest single speedup: the return Adam reaches at about 27000 iterations, Muon reaches by about 5000. Using Muon only for the actor gives most of this, and trains about 12% faster
+- **Muon**: the weight matrices of the actor, critic and world model are trained with [Muon](https://kellerjordan.github.io/posts/muon/) (`optax.contrib.muon`), as in XMimic, rather than Adam (measured here with Muon on the hidden layers of the actor and world model only; see below for all layers). This is the biggest single speedup: the return Adam reaches at about 27000 iterations, Muon reaches by about 5000. Using Muon only for the actor gives most of this, and trains about 12% faster
 - **Symmetry**: with `symmetric=True`, the actor, critic and world model are kept exactly left-right equivariant (see [`asl_rl/symmetry.py`](../../asl_rl/symmetry.py)), as in XMimic: the weights are tied in mirrored pairs at initialization, the gradients are projected onto the tied weights, and the observation normalizers are symmetrized. This costs no training time, and learns faster early on (5 rather than 15 failed clips after 2000 iterations)
 - **Clipping the state gradients**: XMimic also clips each imagined rollout's gradient at each step, to a multiple of the batch's RMS. On top of the above, this gave noticeably lower tracking errors (2.5 rather than 3.0 cm, and 2.7 rather than 3.2 cm on the held-out clips), but no fewer failures (24.5 of the held-out clips), so we left it out
 
@@ -78,10 +78,31 @@ With this many clips, the failure-driven sampling put about 9% of all episodes i
 
 | After 20000 iterations (seed 43) | Failed held-out clips (of 427) | Return | Body position error | With pushes: failed, body position error |
 |---|---|---|---|---|
-| This example | 5.0 | 0.947 | 2.0 cm | 6.3, 2.4 cm |
+| With the cap | 5.0 | 0.947 | 2.0 cm | 6.3, 2.4 cm |
 | Without the cap | 7.0 | 0.931 | 2.3 cm | 8.3, 2.6 cm |
 
 (With pushes: random base velocity changes of up to 0.5 m/s every 1 to 3 s.)
+
+**Muon on all layers, a learning rate decay and shorter episodes.** Three changes, each a few lines, then made training both faster and more precise:
+- **Muon on every weight matrix** (the input and output layers, and the critic, too), rather than only the hidden layers of the actor and world model: fewer failures from the middle of training on, and lower tracking errors
+- **Linearly decaying the policy's learning rate to a tenth over the run** (`lr_decay_iterations`, set to the number of iterations by `train.py`, and `lr_final_ratio`): no effect until the learning rate is small, then fewer failures and lower tracking errors. (Under Adam, this didn't clearly help; see below)
+- **Training episodes of 5 s (250 steps) rather than 10 s**: more episodes start, so the hard parts of the clips are visited more often, which mostly speeds up the middle of training. 150 steps (as XMimic) did about as well, with slightly higher tracking errors
+
+On the 40 LAFAN1 clips, after 5000 iterations (failed clips averaged over the 2000-3000 and 4000-5000 checkpoints, 4 times per clip, seeds 43 and 44):
+
+| | Failed clips (of 40), 2000-3000 | 4000-5000 | Return | Body position error |
+|---|---|---|---|---|
+| This example | 1.8 / 2.8 | 0.5 / 0.7 | 0.868 / 0.842 | 2.7 / 2.7 cm |
+| Before these changes | 4.6 / 5.5 | 1.7 / 3.0 | 0.818 / 0.827 | 2.8 / 2.8 cm |
+| Only the learning rate decay | 4.8 / 5.5 | 0.7 / 1.9 | 0.865 / 0.843 | 2.8 / 2.7 cm |
+| Episodes of 150 steps | 2.5 / 2.0 | 1.3 / 1.3 | 0.866 / 0.863 | 2.8 / 2.7 cm |
+
+And on BONES-SEED, after 20000 iterations (56 minutes, about 5% slower than before), these changes don't reduce the few held-out failures, but track more precisely, on the held-out clips, with pushes, and on the LAFAN1 clips (which the policy doesn't train on). After 5000 iterations, the tracking is as precise as it was after 20000:
+
+| After 20000 iterations (seeds 43 and 44) | Failed held-out clips (of 427) | Return | Body position error | With pushes: failed, body position error | LAFAN1: failed (of 40), body position error |
+|---|---|---|---|---|---|
+| This example | 5.5 / 5.3 | 0.958 / 0.958 | 1.6 / 1.6 cm | 5.8 / 6.0, 2.2 / 2.2 cm | 25.3 / 27.0, 2.8 / 2.7 cm |
+| Before these changes | 5.0 / 3.5 | 0.947 / 0.948 | 2.0 / 2.0 cm | 6.3 / 4.8, 2.4 / 2.4 cm | 28.0 / 28.0, 3.2 / 3.2 cm |
 
 Earlier ablations, with Adam and no symmetry, at 30000 iterations (where noted, we also average the 26000, 28000 and 30000 checkpoints):
 
