@@ -5,7 +5,7 @@ This example trains a single policy to track many motions at once, using [SuperM
 On top of the tracking example, this example adds:
 - **Many clips**: the clips are concatenated, and each episode starts somewhere in one clip, and ends with it (or after 10 s)
 - **SuperMimic's task** (as its `proprio` actor, appendix A of the paper):
-  - The actor sees only its sensors (projected gravity, IMU angular velocity, joint positions and velocities, all noisy, and the last action), and a goal of 10 reference frames, 5 steps apart, from the one the next reward scores. Each goal frame holds the joint positions and velocities, the anchor position relative to the first goal frame, and the anchor orientation relative to the robot's (as a 6D rotation). The goal is noise-free
+  - The actor sees only its sensors (projected gravity, IMU angular velocity, joint positions and velocities, all noisy, and the last action), and a goal of 10 reference frames, 5 steps apart, from the one the next reward scores. Each goal frame holds the joint positions and velocities, the anchor position relative to the first goal frame, and the anchor orientation relative to the robot's (as a 6D rotation). The goal is noise-free. `history_length=10` gives the actor its last 10 sensor frames, as in the paper (SuperMimic's code uses 1; see below)
   - The critic sees the robot's state, the same goal relative to the robot's anchor, and the (normalized) domain randomization parameters, with a 256-128 MLP
   - No self-collision penalty (the policy is deterministic, so it can't exploit near-contacts to lower its action noise, the paper argues), a joint-limit penalty of -2 rather than -10, and no end-effector termination (`ee_termination=True` brings it back)
   - Foot friction from 0.3 to 1.2, and each env keeps its domain randomization across episodes, as SuperMimic's (mjlab) startup events
@@ -114,8 +114,12 @@ And on BONES-SEED, after 20000 iterations (56 minutes, about 5% slower than befo
 |---|---|---|---|---|
 | SuperMimic's task (this example) | 0.3 / 1.0, 2.5 / 2.5 cm | 2.0 / 2.3, 1.7 / 1.7 cm | 2.3 / 2.3, 2.3 / 2.3 cm | 23.3 / 20.5, 3.2 / 3.1 cm |
 | BeyondMimic's task | 0 / 1.5, 2.7 / 2.7 cm | 4.3 / 3.5, 1.7 / 1.7 cm | 3.5 / 2.5, 2.3 / 2.2 cm | 21.3 / 23.8, 2.9 / 2.9 cm |
+| 10 sensor frames (`history_length=10`) | 0 / 0, 2.3 / 2.4 cm | 2.5 / 3.0, 2.3 / 2.4 cm | 2.3 / 2.8, 2.6 / 2.8 cm | 20.3 / 21.0, 3.1 / 3.3 cm |
+| SuperMimic's return-based start sampler | 0.5 / 1.5, 2.6 / 2.6 cm | 2.0 / 3.0, 1.7 / 1.7 cm | 2.5 / 3.5, 2.3 / 2.3 cm | 23.8 / 22.0, 3.2 / 3.3 cm |
 
 Training takes about 5% less time. Without the end-effector termination, though, the feet or hands drift more than 0.25 m from the reference (BeyondMimic's end-effector termination) in about 2.5 times as many held-out clips (13 rather than 5).
+
+The observation history helps on LAFAN1, but on BONES-SEED its held-out error rises after about 10000 iterations (from 1.8 to 2.3 cm, in both seeds), while its training reward keeps rising, and it trains about 9% slower, so it is off by default. SuperMimic's start sampler (bins of 1 s weighted by a softmax of their estimated returns, rather than by their failure rates) did about as well after 20000 iterations, but learned more slowly early on (3.3 / 7.0 failed held-out clips at 5000 iterations, rather than 2.0 / 2.5), so we keep BeyondMimic's. SuperMimic's feasibility filters for BONES-SEED (elevated support, ground penetration and floating feet) flag none of the held-out clips that fail here, which are mostly acrobatics, so we don't filter.
 
 Earlier ablations, with Adam and no symmetry, at 30000 iterations (where noted, we also average the 26000, 28000 and 30000 checkpoints):
 

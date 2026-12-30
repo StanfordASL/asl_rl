@@ -40,6 +40,9 @@ class TrackingConfig:
     # track with a fixed lag
     goal_frames: int = 10
     goal_stride: int = 5
+    # How many of its last sensor frames the actor sees (SuperMimic's paper: 10,
+    # its code: 1)
+    history_length: int = 1
 
     # Actor proprioception noise (uniform half-widths). The goal is noise-free
     noise_projected_gravity: float = 0.05
@@ -124,6 +127,7 @@ class TrackingState:
     push_interval_steps: jax.Array
     dr_params: DRParams
     sampler_failure_ema: jax.Array
+    sensors: jax.Array  # the actor's last history_length sensor frames, oldest first
 
 
 @struct.dataclass
@@ -133,6 +137,7 @@ class ModelTask:
     frame: jax.Array
     last_act: jax.Array
     encoder_bias: jax.Array
+    sensors: jax.Array | None = None  # as TrackingState's, only while imagining
 
 
 class TrackingEnv(ModelBasedEnvironment):
@@ -177,8 +182,9 @@ class TrackingEnv(ModelBasedEnvironment):
         self.foot_geom_ids = np.array([model.geom(n).id for n in g1.FOOT_GEOM_NAMES])
         self.gyro_adr = int(model.sensor(g1.GYRO_SENSOR).adr[0])
 
-        # Uniform noise half-widths on the actor's proprioception (layout of
-        # actor_observation)
+        self.history_length = cfg.history_length
+        # Uniform noise half-widths on the actor's sensors (layout of
+        # sensor_observation; none on the last action)
         nu = self.nu
         self.actor_noise = jnp.concatenate(
             [
@@ -186,6 +192,7 @@ class TrackingEnv(ModelBasedEnvironment):
                 jnp.full(3, cfg.noise_base_ang_vel),
                 jnp.full(nu, cfg.noise_joint_pos),
                 jnp.full(nu, cfg.noise_joint_vel),
+                jnp.zeros(nu),
             ]
         )
         # Domain randomization ranges (layout of _context), to normalize the critic's
@@ -255,7 +262,7 @@ class TrackingEnv(ModelBasedEnvironment):
 
     def _reset(self, key: jax.Array, failure_ema: jax.Array, dr_params: DRParams):
         cfg = self.cfg
-        frame_key, rsi_key, push_key, delay_key, obs_key = jax.random.split(key, 5)
+        frame_key, rsi_key, push_key, delay_key, sensor_key = jax.random.split(key, 5)
 
         model = randomize_model(
             self.mjx_model, dr_params, self.torso_id, self.foot_geom_ids
@@ -284,11 +291,18 @@ class TrackingEnv(ModelBasedEnvironment):
             ),
             dr_params=dr_params,
             sampler_failure_ema=failure_ema,
+            # The first reading, repeated with fresh noise, as model_observation pads
+            sensors=jax.vmap(self._sensors, (None, None, None, 0))(
+                data,
+                jnp.zeros(self.nu),
+                dr_params.encoder_bias,
+                jax.random.split(sensor_key, cfg.history_length),
+            ),
         )
-        return self._state_obs(state, obs_key), state
+        return self._state_obs(state), state
 
     def step(self, key: jax.Array, state: TrackingState, action: jax.Array, ctx=None):
-        push_key, obs_key = jax.random.split(key)
+        push_key, sensor_key = jax.random.split(key)
         model = randomize_model(
             self.mjx_model, state.dr_params, self.torso_id, self.foot_geom_ids
         )
@@ -300,7 +314,13 @@ class TrackingEnv(ModelBasedEnvironment):
             self.cfg.push_velocity,
         )
         data = self._sim_step(model, data, state, action)
-        next_state = state.replace(data=data, step=state.step + 1, last_act=action)
+        sensors = self._sensors(data, action, state.dr_params.encoder_bias, sensor_key)
+        next_state = state.replace(
+            data=data,
+            step=state.step + 1,
+            last_act=action,
+            sensors=jnp.concatenate([state.sensors[1:], sensors[None]]),
+        )
         frame = self._frame(next_state)
         ref_motion = self.motion[frame]
         robot_motion = self._data_to_robot_motion(data)
@@ -336,7 +356,7 @@ class TrackingEnv(ModelBasedEnvironment):
             f"sampler/{k}": v
             for k, v in self.sampler.metrics(next_state.sampler_failure_ema).items()
         }
-        obs = self._state_obs(next_state, obs_key)
+        obs = self._state_obs(next_state)
         return obs, next_state, reward, terminated, truncated, info
 
     def _sim_step(self, model, data, state: TrackingState, action) -> mjx.Data:
@@ -380,14 +400,14 @@ class TrackingEnv(ModelBasedEnvironment):
         joints, one = self.joint_mirror, sym.Mirror.identity(1)
         goal = sym.Mirror.concat(joints, joints, sym.VECTOR, sym.ROTATION_6D)
         goal = goal.repeat(self.cfg.goal_frames)
-        actor = sym.Mirror.concat(
+        sensors = sym.Mirror.concat(
             sym.VECTOR,  # projected gravity
             sym.PSEUDOVECTOR,  # angular velocity
             joints,  # joint pos, vel, last action
             joints,
             joints,
-            goal,
         )
+        actor = sym.Mirror.concat(sensors.repeat(self.cfg.history_length), goal)
         # COM offset, foot friction, encoder bias, action delay
         context = sym.Mirror.concat(sym.VECTOR, one, joints, one)
         critic = sym.Mirror.concat(
@@ -402,12 +422,18 @@ class TrackingEnv(ModelBasedEnvironment):
         )
         return Observation(actor=actor, critic=critic), joints, context
 
-    def model_observation(self, key: jax.Array, snapshot: Snapshot) -> Observation:
-        task = snapshot.task
-        data = self._kinematics(snapshot.physics)
-        return self._get_obs(
-            data, task.frame, task.last_act, task.encoder_bias, snapshot.context, key
-        )
+    def model_observation(
+        self, key: jax.Array, snapshots: Snapshot
+    ) -> tuple[Observation, Snapshot]:
+        # The sensor history of the snapshots, with fresh noise
+        datas = jax.vmap(self._kinematics)(snapshots.physics)
+        keys = jax.random.split(key, self.history_length)
+        task = snapshots.task
+        sensors = jax.vmap(self._sensors)(datas, task.last_act, task.encoder_bias, keys)
+        snapshot, data = jax.tree.map(lambda x: x[-1], (snapshots, datas))
+        snapshot = snapshot._replace(task=snapshot.task.replace(sensors=sensors))
+        obs = self._get_obs(data, snapshot.task.frame, sensors, snapshot.context)
+        return obs, snapshot
 
     def model_step(
         self,
@@ -432,12 +458,13 @@ class TrackingEnv(ModelBasedEnvironment):
         errors = self._failure_errors(ref_motion, robot_motion, reanchored_motion)
         errors = jnp.concatenate([jnp.atleast_1d(e) for e in errors.values()])
         survival = jnp.prod(jax.nn.sigmoid((1.0 - errors) / cfg.termination_softness))
+        sensors = self._sensors(data, action, task.encoder_bias, key)
+        sensors = jnp.concatenate([task.sensors[1:], sensors[None]])
         next_snapshot = snapshot._replace(
-            physics=physics, task=task.replace(frame=frame, last_act=action)
+            physics=physics,
+            task=task.replace(frame=frame, last_act=action, sensors=sensors),
         )
-        obs = self._get_obs(
-            data, frame, action, task.encoder_bias, snapshot.context, key
-        )
+        obs = self._get_obs(data, frame, sensors, snapshot.context)
         return obs, next_snapshot, reward, 1.0 - survival
 
     def _kinematics(self, physics: FloatingBase) -> mjx.Data:
@@ -448,46 +475,47 @@ class TrackingEnv(ModelBasedEnvironment):
             data = fn(model, data)
         return mjx.sensor_vel(model, data)
 
-    def _state_obs(self, state: TrackingState, key: jax.Array) -> Observation:
+    def _state_obs(self, state: TrackingState) -> Observation:
         return self._get_obs(
-            state.data,
-            self._frame(state),
-            state.last_act,
-            state.dr_params.encoder_bias,
-            self._context(state),
-            key,
+            state.data, self._frame(state), state.sensors, self._context(state)
+        )
+
+    def _sensors(
+        self,
+        data: mjx.Data,
+        last_act: jax.Array,
+        encoder_bias: jax.Array,
+        key: jax.Array,
+    ) -> jax.Array:
+        # What the robot reads, with noise. The actor reads biased encoders, the
+        # critic the true joint positions
+        sensors = sensor_observation(
+            data.xquat[self.body_ids[g1.ANCHOR_IDX]],
+            data.sensordata[self.gyro_adr : self.gyro_adr + 3],
+            data.qpos[7:] - self.default_pose + encoder_bias,
+            data.qvel[6:],
+            last_act,
+        )
+        return sensors + jax.random.uniform(key, sensors.shape, minval=-1) * (
+            self.actor_noise
         )
 
     def _get_obs(
         self,
         data: mjx.Data,
         frame: jax.Array,
-        last_act: jax.Array,
-        encoder_bias: jax.Array,
+        sensors: jax.Array,
         context: jax.Array,
-        key: jax.Array,
     ) -> Observation:
         cfg = self.cfg
         pelvis = self.body_ids[g1.ANCHOR_IDX]  # the anchor and the floating base
         anchor_pos, anchor_quat = data.xpos[pelvis], data.xquat[pelvis]
-        ang_vel = data.sensordata[self.gyro_adr : self.gyro_adr + 3]
         joint_pos, joint_vel = data.qpos[7:], data.qvel[6:]
 
-        # Sensor-only actor: what the robot reads, plus the goal. The actor reads
-        # biased encoders, the critic the true joint positions
+        # Sensor-only actor: its last sensor readings, and the goal
         actor = actor_observation(
-            self.motion,
-            self.clip_end,
-            frame,
-            cfg,
-            anchor_quat,
-            ang_vel,
-            joint_pos - self.default_pose + encoder_bias,
-            joint_vel,
-            last_act,
+            self.motion, self.clip_end, frame, cfg, anchor_quat, sensors
         )
-        noise = jnp.pad(self.actor_noise, (0, actor.size - self.actor_noise.size))
-        actor = actor + jax.random.uniform(key, actor.shape, minval=-1) * noise
 
         # Privileged critic: the floating base state, the goal relative to the robot,
         # and the normalized domain randomization
@@ -649,23 +677,34 @@ def reanchor(ref_motion: Motion, robot_motion: Motion) -> Motion:
     )
 
 
-def actor_observation(
-    motion: Motion,
-    clip_end: jax.Array,
-    frame: jax.Array,
-    cfg: TrackingConfig,
+def sensor_observation(
     anchor_quat: jax.Array,
     base_ang_vel: jax.Array,
     joint_pos_rel: jax.Array,
     joint_vel: jax.Array,
     last_action: jax.Array,
 ) -> jax.Array:
-    """The actor's input, before noise: projected gravity, IMU angular velocity, joint
-    positions (relative to the default pose) and velocities, the last action, and the
-    goal with its positions relative to the reference"""
+    """One frame of what the actor reads (before noise): projected gravity, IMU angular
+    velocity, joint positions (relative to the default pose) and velocities, and the
+    last action"""
+    gravity = projected_gravity(anchor_quat)
+    return jnp.concatenate(
+        [gravity, base_ang_vel, joint_pos_rel, joint_vel, last_action]
+    )
+
+
+def actor_observation(
+    motion: Motion,
+    clip_end: jax.Array,
+    frame: jax.Array,
+    cfg: TrackingConfig,
+    anchor_quat: jax.Array,
+    sensors: jax.Array,
+) -> jax.Array:
+    """The actor's input: its last ``cfg.history_length`` sensor frames (oldest
+    first), and the goal with its positions relative to the reference"""
     goal = goal_window(motion, clip_end, frame, cfg, anchor_quat, origin=None)
-    proprio = [projected_gravity(anchor_quat), base_ang_vel, joint_pos_rel, joint_vel]
-    return jnp.concatenate([*proprio, last_action, goal])
+    return jnp.concatenate([sensors.reshape(-1), goal])
 
 
 def goal_window(

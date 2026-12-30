@@ -18,7 +18,7 @@ import jax.numpy as jnp
 import mujoco
 import mujoco.viewer
 import numpy as np
-from env import TrackingConfig, actor_observation, reference_state
+from env import TrackingConfig, actor_observation, reference_state, sensor_observation
 from motion import Motion
 
 from asl_rl import latest_checkpoint, load_policy
@@ -53,20 +53,20 @@ def main():
     clip_end = jnp.full(motion.num_frames, motion.num_frames - 1)
 
     @jax.jit
-    def act(frame, anchor_quat, gyro, joint_pos, joint_vel, last_action):
-        obs = actor_observation(
-            motion,
-            clip_end,
-            frame,
-            cfg,
-            anchor_quat,
-            gyro,
-            joint_pos,
-            joint_vel,
-            last_action,
-        )
+    def act(frame, sensors, anchor_quat):
+        # sensors: the last history_length sensor frames, oldest first
+        obs = actor_observation(motion, clip_end, frame, cfg, anchor_quat, sensors)
         obs = jnp.clip(jnp.nan_to_num(obs), -cfg.obs_clip, cfg.obs_clip)
         return policy(obs.astype(jnp.float32))
+
+    def read_sensors(last_action):
+        return sensor_observation(
+            d.xquat[anchor_id],
+            d.sensordata[gyro_adr : gyro_adr + 3],
+            d.qpos[7:] - default_pose,
+            d.qvel[6:],
+            last_action,
+        )
 
     lowers, uppers = m.jnt_range[1:].T
 
@@ -78,28 +78,22 @@ def main():
 
     reset()
     step, last_action = 0, np.zeros(m.nu)
+    sensors = jnp.tile(read_sensors(last_action), (cfg.history_length, 1))
     with mujoco.viewer.launch_passive(m, d) as viewer:
         while viewer.is_running():
             step_start = time.time()
             frame = min(step, motion.num_frames - 1)
-            action = np.asarray(
-                act(
-                    frame,
-                    d.xquat[anchor_id],
-                    d.sensordata[gyro_adr : gyro_adr + 3],
-                    d.qpos[7:] - default_pose,
-                    d.qvel[6:],
-                    last_action,
-                )
-            )
+            action = np.asarray(act(frame, sensors, d.xquat[anchor_id]))
             d.ctrl[:] = default_pose + action * action_scale
             mujoco.mj_step(m, d, nstep=n_substeps)
             viewer.sync()
             step, last_action = step + 1, action
+            sensors = jnp.concatenate([sensors[1:], read_sensors(action)[None]])
 
             if step >= motion.num_frames - 1:
                 reset()
                 step, last_action = 0, np.zeros(m.nu)
+                sensors = jnp.tile(read_sensors(last_action), (cfg.history_length, 1))
 
             elapsed = time.time() - step_start
             if elapsed < cfg.ctrl_dt:

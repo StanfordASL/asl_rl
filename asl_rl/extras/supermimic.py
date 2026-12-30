@@ -71,11 +71,20 @@ class ModelBasedEnvironment(Environment):
     These are all for a single env, and must be differentiable (in the physics)
     """
 
+    history_length: int = 1
+    """How many consecutive snapshots model_observation takes (for observation
+    histories)"""
+
     def model_snapshot(self, state: State) -> Snapshot:
         raise NotImplementedError
 
-    def model_observation(self, key: jax.Array, snapshot: Snapshot) -> Observation:
-        # The (noisy) observation of a snapshot, as env.step would return it
+    def model_observation(
+        self, key: jax.Array, snapshots: Snapshot
+    ) -> tuple[Observation, Snapshot]:
+        # The (noisy) observation of the last of `history_length` consecutive snapshots
+        # of an episode (leading axis; before the episode starts, its first snapshot is
+        # repeated), as env.step would return it, and the snapshot to imagine from (which
+        # can carry more for model_step, e.g. the observation history)
         raise NotImplementedError
 
     def model_step(
@@ -218,6 +227,24 @@ class ReplayBuffer(NamedTuple):
             return x[times, envs]
 
         return jax.tree.map(take, (self.snapshot, self.action, self.done))
+
+    def sample_history(self, key: jax.Array, batch_size: int, length: int):
+        """Random snapshots, each with the `length` - 1 before it (oldest first), as
+        leaves of shape (batch_size, length, ...). Before the start of the episode (or
+        of the buffer), the episode's first stored snapshot is repeated"""
+        size, num_envs = self.done.shape
+        time_key, env_key = jax.random.split(key)
+        oldest = self.index - self.count
+        end = jax.random.randint(time_key, (batch_size, 1), 0, self.count)
+        times = oldest + end + jnp.arange(1 - length, 1)
+        envs = jax.random.randint(env_key, (batch_size, 1), 0, num_envs)
+        # A slot is before the episode if an episode ends at it or any later slot
+        ends = self.done[times % size, envs].at[:, -1].set(False)
+        before = jnp.flip(jnp.cumsum(jnp.flip(ends, 1), 1), 1) > 0
+        first = jnp.sum(before | (times < oldest), axis=1, keepdims=True)
+        times = jnp.maximum(times, times[:, :1] + first) % size
+
+        return jax.tree.map(lambda x: x[times, envs], self.snapshot)
 
 
 class TrainingState(NamedTuple):
@@ -564,7 +591,7 @@ class SuperMimicRunner:
             )
 
         first_key, key = jax.random.split(key)
-        obs = jax.vmap(env.model_observation)(
+        obs, start = jax.vmap(env.model_observation)(
             jax.random.split(first_key, batch_size), start
         )
         # Checkpointing the step recomputes its intermediate values in the backward
@@ -581,9 +608,7 @@ class SuperMimicRunner:
         cfg = self.cfg
         batch_size = cfg.batch_size // cfg.num_devices
         start_key, imagine_key, critic_key = jax.random.split(key, 3)
-        start = jax.tree.map(
-            lambda x: x[:, 0], buffer.sample(start_key, batch_size, 1)[0]
-        )
+        start = buffer.sample_history(start_key, batch_size, self.env.history_length)
         discount = cfg.gamma ** jnp.arange(cfg.horizon)[:, None]
 
         def loss_fn(actor_params):
