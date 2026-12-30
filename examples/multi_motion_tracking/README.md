@@ -1,10 +1,14 @@
 # Humanoid multi-motion tracking with SuperMimic
 
-This example trains a single policy to track many motions at once, using [SuperMimic](https://arxiv.org/abs/2610.28480) rather than PPO. The task itself (rewards, terminations, domain randomization, adaptive sampling) is the BeyondMimic task from the [tracking example](../tracking/README.md). Check that out first, including for how to retarget the LAFAN1 motions with `frax`.
+This example trains a single policy to track many motions at once, using [SuperMimic](https://arxiv.org/abs/2610.28480) rather than PPO. The task is SuperMimic's version of the BeyondMimic task from the [tracking example](../tracking/README.md). Check that out first, including for how to retarget the LAFAN1 motions with `frax`.
 
 On top of the tracking example, this example adds:
-- **Many clips**: the clips are concatenated, and each episode starts somewhere in one clip, and ends with it (or after 5 s)
-- **Upcoming reference frames**: the next 10 reference frames (anchor pose relative to the current reference heading, and joint positions) are added to the observations, so the policy knows which way the motion is going
+- **Many clips**: the clips are concatenated, and each episode starts somewhere in one clip, and ends with it (or after 10 s)
+- **SuperMimic's task** (as its `proprio` actor, appendix A of the paper):
+  - The actor sees only its sensors (projected gravity, IMU angular velocity, joint positions and velocities, all noisy, and the last action), and a goal of 10 reference frames, 5 steps apart, from the one the next reward scores. Each goal frame holds the joint positions and velocities, the anchor position relative to the first goal frame, and the anchor orientation relative to the robot's (as a 6D rotation). The goal is noise-free
+  - The critic sees the robot's state, the same goal relative to the robot's anchor, and the (normalized) domain randomization parameters, with a 256-128 MLP
+  - No self-collision penalty (the policy is deterministic, so it can't exploit near-contacts to lower its action noise, the paper argues), a joint-limit penalty of -2 rather than -10, and no end-effector termination (`ee_termination=True` brings it back)
+  - Foot friction from 0.3 to 1.2, and each env keeps its domain randomization across episodes, as SuperMimic's (mjlab) startup events
 - **Model-based training**: the env implements the extra methods needed by `asl_rl/extras/supermimic.py`
 - **Pelvis anchor**: the reference is anchored to the pelvis rather than the torso (as in SuperMimic and XMimic). The pelvis is the root of the world model's state, and where the IMU is, so the anchor's reward and termination terms don't depend on the waist joints. In a short test, this gave slightly lower tracking errors (about 0.25 cm) and fewer failed clips early on
 - **Left-right symmetry**: the env also gives the mirror maps of its observations, actions and sim parameters, so the actor, critic and world model can be kept exactly symmetric (see below)
@@ -103,6 +107,15 @@ And on BONES-SEED, after 20000 iterations (56 minutes, about 5% slower than befo
 |---|---|---|---|---|---|
 | This example | 5.5 / 5.3 | 0.958 / 0.958 | 1.6 / 1.6 cm | 5.8 / 6.0, 2.2 / 2.2 cm | 25.3 / 27.0, 2.8 / 2.7 cm |
 | Before these changes | 5.0 / 3.5 | 0.947 / 0.948 | 2.0 / 2.0 cm | 6.3 / 4.8, 2.4 / 2.4 cm | 28.0 / 28.0, 3.2 / 3.2 cm |
+
+**SuperMimic's task.** The results above use BeyondMimic's task (its actor and critic observations, the end-effector termination, and episodes of 5 s). Switching to SuperMimic's task (see the top), with episodes of 10 s (5 and 10 s did about as well with its task), and counting a clip as failed only on SuperMimic's terminations (anchor height and tilt, as SuperMimic and XMimic evaluate), on the 40 LAFAN1 clips after 5000 iterations, and on BONES-SEED after 20000 (seeds 43 and 44):
+
+| | LAFAN1: failed (of 40), body position error | BONES-SEED held-out: failed (of 427), body position error | With pushes | LAFAN1, trained on BONES-SEED |
+|---|---|---|---|---|
+| SuperMimic's task (this example) | 0.3 / 1.0, 2.5 / 2.5 cm | 2.0 / 2.3, 1.7 / 1.7 cm | 2.3 / 2.3, 2.3 / 2.3 cm | 23.3 / 20.5, 3.2 / 3.1 cm |
+| BeyondMimic's task | 0 / 1.5, 2.7 / 2.7 cm | 4.3 / 3.5, 1.7 / 1.7 cm | 3.5 / 2.5, 2.3 / 2.2 cm | 21.3 / 23.8, 2.9 / 2.9 cm |
+
+Training takes about 5% less time. Without the end-effector termination, though, the feet or hands drift more than 0.25 m from the reference (BeyondMimic's end-effector termination) in about 2.5 times as many held-out clips (13 rather than 5).
 
 Earlier ablations, with Adam and no symmetry, at 30000 iterations (where noted, we also average the 26000, 28000 and 30000 checkpoints):
 

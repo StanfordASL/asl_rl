@@ -48,7 +48,7 @@ def main():
         output_init_scale=0.01,
         dtype="bfloat16",
     )
-    critic = MLP(1, (512, 256, 128), "elu", output_init_scale=1.0, dtype="bfloat16")
+    critic = MLP(1, (256, 128), "elu", output_init_scale=1.0, dtype="bfloat16")
     world_model = WorldModel(env.action_dim, env_cfg.ctrl_dt, env.n_substeps)
 
     # We'll use wandb for this example, as training takes a while

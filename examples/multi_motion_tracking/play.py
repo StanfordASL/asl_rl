@@ -18,13 +18,7 @@ import jax.numpy as jnp
 import mujoco
 import mujoco.viewer
 import numpy as np
-from env import (
-    TrackingConfig,
-    actor_observation,
-    anchor_orientation_6d,
-    future_reference,
-    reference_state,
-)
+from env import TrackingConfig, actor_observation, reference_state
 from motion import Motion
 
 from asl_rl import latest_checkpoint, load_policy
@@ -60,19 +54,17 @@ def main():
 
     @jax.jit
     def act(frame, anchor_quat, gyro, joint_pos, joint_vel, last_action):
-        motion_frame = motion[frame]
-        anchor_ori = anchor_orientation_6d(motion_frame, anchor_quat)
         obs = actor_observation(
-            motion_frame.joint_pos,
-            motion_frame.joint_vel,
-            anchor_ori,
+            motion,
+            clip_end,
+            frame,
+            cfg,
+            anchor_quat,
             gyro,
             joint_pos,
             joint_vel,
             last_action,
         )
-        future = future_reference(motion, clip_end, frame, cfg.future_frames)
-        obs = jnp.concatenate([obs, future])
         obs = jnp.clip(jnp.nan_to_num(obs), -cfg.obs_clip, cfg.obs_clip)
         return policy(obs.astype(jnp.float32))
 

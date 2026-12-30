@@ -6,7 +6,6 @@ ASSETS_DIR = Path(__file__).resolve().parents[1] / "assets" / "unitree_g1"
 SCENE_XML = ASSETS_DIR / "scene_flat.xml"
 
 # Pelvis IMU sensors.
-LOCAL_LINVEL_SENSOR = "imu_lin_vel"
 GYRO_SENSOR = "imu_ang_vel"
 
 # Per-joint action scale (mjlab G1_ACTION_SCALE = 0.25 * effort / kp), in

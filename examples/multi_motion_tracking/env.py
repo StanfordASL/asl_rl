@@ -1,6 +1,8 @@
 """Whole-body tracking of many motions for the Unitree G1, for model-based training
 
-Based on the BeyondMimic implementation in MJLab, as in examples/tracking
+SuperMimic's task: BeyondMimic's (as in examples/tracking), with a sensor-only actor,
+a strided goal window, a smaller privileged critic, no end-effector termination, and
+a weaker joint-limit penalty
 """
 
 from dataclasses import dataclass
@@ -27,19 +29,20 @@ class TrackingConfig:
     motion_files: tuple[str, ...]
     """One or more reference clips (frax .npz)"""
 
-    # Timing (200 Hz physics, 50 Hz control, 5 s training episodes)
+    # Timing (200 Hz physics, 50 Hz control, 10 s training episodes)
     ctrl_dt: float = 0.02
     sim_dt: float = 0.005
-    episode_length: int = 250
+    episode_length: int = 500
 
-    # Upcoming reference frames in the observations, so the policy knows which way
-    # each clip is going
+    # The goal: goal_frames reference frames goal_stride steps apart (0.9 s ahead),
+    # starting from the frame the next reward scores
     # TODO(teleop): a live reference has no future. Pad with the current frame, or
     # track with a fixed lag
-    future_frames: int = 10
+    goal_frames: int = 10
+    goal_stride: int = 5
 
-    # Actor observation noise (uniform half-widths)
-    noise_anchor_ori: float = 0.05
+    # Actor proprioception noise (uniform half-widths). The goal is noise-free
+    noise_projected_gravity: float = 0.05
     noise_base_ang_vel: float = 0.2
     noise_joint_pos: float = 0.01
     noise_joint_vel: float = 0.5
@@ -52,7 +55,7 @@ class TrackingConfig:
     w_body_lin_vel: float = 1.0
     w_body_ang_vel: float = 1.0
     w_action_rate: float = -0.1
-    w_joint_limit: float = -10.0
+    w_joint_limit: float = -2.0
     std_root_pos: float = 0.3
     std_root_ori: float = 0.4
     std_body_pos: float = 0.3
@@ -64,6 +67,9 @@ class TrackingConfig:
     # Tracking terminations
     anchor_pos_threshold: float = 0.25  # z only
     anchor_ori_threshold: float = 0.8  # projected gravity z
+    # BeyondMimic's end-effector (feet, hands) height termination, which SuperMimic
+    # drops. On BONES-SEED it halved the clips whose feet or hands drift > 0.25 m
+    ee_termination: bool = False
     ee_body_pos_threshold: float = 0.25  # z only
     # Smooth terminations for model-based training: sigmoid width, as a fraction of
     # each threshold
@@ -91,7 +97,7 @@ class TrackingConfig:
     push_interval_range: tuple[float, float] = (1.0, 3.0)
     push_velocity: tuple[float, ...] = (0.0,) * 6
     dr_com_offset_half: tuple[float, float, float] = (0.025, 0.05, 0.05)
-    dr_foot_friction_range: tuple[float, float] = (0.3, 1.6)
+    dr_foot_friction_range: tuple[float, float] = (0.3, 1.2)
     dr_encoder_bias_range: tuple[float, float] = (-0.01, 0.01)
 
     # Guards against a diverged simulation poisoning training
@@ -169,8 +175,34 @@ class TrackingEnv(ModelBasedEnvironment):
         self.body_root_ids = jnp.array(model.body_rootid[self.body_ids])
         self.torso_id = model.body(g1.COM_RANDOMIZATION_BODY).id
         self.foot_geom_ids = np.array([model.geom(n).id for n in g1.FOOT_GEOM_NAMES])
-        self.linvel_adr = int(model.sensor(g1.LOCAL_LINVEL_SENSOR).adr[0])
         self.gyro_adr = int(model.sensor(g1.GYRO_SENSOR).adr[0])
+
+        # Uniform noise half-widths on the actor's proprioception (layout of
+        # actor_observation)
+        nu = self.nu
+        self.actor_noise = jnp.concatenate(
+            [
+                jnp.full(3, cfg.noise_projected_gravity),
+                jnp.full(3, cfg.noise_base_ang_vel),
+                jnp.full(nu, cfg.noise_joint_pos),
+                jnp.full(nu, cfg.noise_joint_vel),
+            ]
+        )
+        # Domain randomization ranges (layout of _context), to normalize the critic's
+        com_half = np.array(cfg.dr_com_offset_half)
+        ranges = [
+            (-com_half, com_half),
+            ([cfg.dr_foot_friction_range[0]], [cfg.dr_foot_friction_range[1]]),
+            (
+                np.full(nu, cfg.dr_encoder_bias_range[0]),
+                np.full(nu, cfg.dr_encoder_bias_range[1]),
+            ),
+            ([cfg.action_delay_substeps[0]], [cfg.action_delay_substeps[1]]),
+        ]
+        self.context_low = jnp.concatenate([jnp.asarray(lo, float) for lo, _ in ranges])
+        self.context_high = jnp.concatenate(
+            [jnp.asarray(hi, float) for _, hi in ranges]
+        )
 
         self.motion, self.clip_end = Motion.load_clips(
             cfg.motion_files, model, self.body_ids
@@ -211,19 +243,20 @@ class TrackingEnv(ModelBasedEnvironment):
         )
 
     def reset(self, key: jax.Array, ctx=None) -> tuple[Observation, TrackingState]:
-        return self._reset(key, self.sampler.init())
-
-    def reset_from(self, key: jax.Array, state: TrackingState, ctx=None):
-        # Carry the start-frame failure statistics into the next episode
-        return self._reset(key, state.sampler_failure_ema)
-
-    def _reset(self, key: jax.Array, failure_ema: jax.Array):
-        cfg = self.cfg
-        frame_key, rsi_key, push_key, dr_key, delay_key, obs_key = jax.random.split(
-            key, 6
+        dr_key, key = jax.random.split(key)
+        return self._reset(
+            key, self.sampler.init(), sample_dr(dr_key, self.cfg, self.nu)
         )
 
-        dr_params = sample_dr(dr_key, cfg, self.nu)
+    def reset_from(self, key: jax.Array, state: TrackingState, ctx=None):
+        # Carry the start-frame failure statistics into the next episode. Each env
+        # keeps its domain randomization, as mjlab's startup events
+        return self._reset(key, state.sampler_failure_ema, state.dr_params)
+
+    def _reset(self, key: jax.Array, failure_ema: jax.Array, dr_params: DRParams):
+        cfg = self.cfg
+        frame_key, rsi_key, push_key, delay_key, obs_key = jax.random.split(key, 5)
+
         model = randomize_model(
             self.mjx_model, dr_params, self.torso_id, self.foot_geom_ids
         )
@@ -322,59 +355,59 @@ class TrackingEnv(ModelBasedEnvironment):
     # Model-based training (see asl_rl/extras/supermimic.py) #
 
     def model_snapshot(self, state: TrackingState) -> Snapshot:
-        dr = state.dr_params
         return Snapshot(
             physics=FloatingBase(state.data.qpos, state.data.qvel),
-            # Everything else that the dynamics depend on
-            context=jnp.concatenate(
-                [
-                    dr.com_offset,
-                    dr.foot_friction[None],
-                    dr.encoder_bias,
-                    state.action_delay[None].astype(jnp.float32),
-                ]
+            context=self._context(state),
+            task=ModelTask(
+                self._frame(state), state.last_act, state.dr_params.encoder_bias
             ),
-            task=ModelTask(self._frame(state), state.last_act, dr.encoder_bias),
+        )
+
+    def _context(self, state: TrackingState) -> jax.Array:
+        # Everything else that the dynamics depend on
+        dr = state.dr_params
+        return jnp.concatenate(
+            [
+                dr.com_offset,
+                dr.foot_friction[None],
+                dr.encoder_bias,
+                state.action_delay[None].astype(jnp.float32),
+            ]
         )
 
     def mirrors(self) -> tuple[Observation, sym.Mirror, sym.Mirror]:
-        # Left-right mirror maps, matching the layouts of _get_obs and model_snapshot
+        # Left-right mirror maps, matching the layouts of _get_obs and _context
         joints, one = self.joint_mirror, sym.Mirror.identity(1)
-        future = sym.Mirror.concat(sym.VECTOR, sym.ROTATION_6D, joints)
-        future = future.repeat(self.cfg.future_frames)
+        goal = sym.Mirror.concat(joints, joints, sym.VECTOR, sym.ROTATION_6D)
+        goal = goal.repeat(self.cfg.goal_frames)
         actor = sym.Mirror.concat(
-            joints,  # reference joint pos, vel
-            joints,
-            sym.ROTATION_6D,  # anchor orientation
+            sym.VECTOR,  # projected gravity
             sym.PSEUDOVECTOR,  # angular velocity
             joints,  # joint pos, vel, last action
             joints,
             joints,
-            future,
-        )
-        bodies = g1.TRACKED_BODY_NAMES
-        critic = sym.Mirror.concat(
-            joints,
-            joints,
-            sym.VECTOR,  # anchor position, orientation
-            sym.ROTATION_6D,
-            sym.body_mirror(bodies, sym.VECTOR),  # body positions, orientations
-            sym.body_mirror(bodies, sym.ROTATION_6D),
-            sym.VECTOR,  # linear, angular velocity
-            sym.PSEUDOVECTOR,
-            joints,
-            joints,
-            joints,
-            future,
+            goal,
         )
         # COM offset, foot friction, encoder bias, action delay
         context = sym.Mirror.concat(sym.VECTOR, one, joints, one)
+        critic = sym.Mirror.concat(
+            one,  # root height
+            sym.VECTOR,  # projected gravity, linear velocity
+            sym.VECTOR,
+            sym.PSEUDOVECTOR,  # angular velocity
+            joints,  # joint pos, vel
+            joints,
+            goal,
+            context,
+        )
         return Observation(actor=actor, critic=critic), joints, context
 
     def model_observation(self, key: jax.Array, snapshot: Snapshot) -> Observation:
         task = snapshot.task
         data = self._kinematics(snapshot.physics)
-        return self._get_obs(data, task.frame, task.last_act, task.encoder_bias, key)
+        return self._get_obs(
+            data, task.frame, task.last_act, task.encoder_bias, snapshot.context, key
+        )
 
     def model_step(
         self,
@@ -402,7 +435,9 @@ class TrackingEnv(ModelBasedEnvironment):
         next_snapshot = snapshot._replace(
             physics=physics, task=task.replace(frame=frame, last_act=action)
         )
-        obs = self._get_obs(data, frame, action, task.encoder_bias, key)
+        obs = self._get_obs(
+            data, frame, action, task.encoder_bias, snapshot.context, key
+        )
         return obs, next_snapshot, reward, 1.0 - survival
 
     def _kinematics(self, physics: FloatingBase) -> mjx.Data:
@@ -419,6 +454,7 @@ class TrackingEnv(ModelBasedEnvironment):
             self._frame(state),
             state.last_act,
             state.dr_params.encoder_bias,
+            self._context(state),
             key,
         )
 
@@ -428,76 +464,59 @@ class TrackingEnv(ModelBasedEnvironment):
         frame: jax.Array,
         last_act: jax.Array,
         encoder_bias: jax.Array,
+        context: jax.Array,
         key: jax.Array,
     ) -> Observation:
         cfg = self.cfg
-        ref_motion = self.motion[frame]
-        robot_motion = self._data_to_robot_motion(data)
-        anchor = g1.ANCHOR_IDX
-        anchor_pos, anchor_quat = (
-            robot_motion.body_pos_w[anchor],
-            robot_motion.body_quat_w[anchor],
-        )
+        pelvis = self.body_ids[g1.ANCHOR_IDX]  # the anchor and the floating base
+        anchor_pos, anchor_quat = data.xpos[pelvis], data.xquat[pelvis]
         ang_vel = data.sensordata[self.gyro_adr : self.gyro_adr + 3]
-        lin_vel = data.sensordata[self.linvel_adr : self.linvel_adr + 3]
-        joint_pos_rel = robot_motion.joint_pos - self.default_pose
-        joint_vel = robot_motion.joint_vel
-        anchor_ori = anchor_orientation_6d(ref_motion, anchor_quat)
+        joint_pos, joint_vel = data.qpos[7:], data.qvel[6:]
 
-        def noisy(x, scale, noise_key):
-            return x + jax.random.uniform(
-                noise_key, x.shape, minval=-scale, maxval=scale
-            )
-
-        keys = jax.random.split(key, 4)
+        # Sensor-only actor: what the robot reads, plus the goal. The actor reads
+        # biased encoders, the critic the true joint positions
         actor = actor_observation(
-            ref_motion.joint_pos,
-            ref_motion.joint_vel,
-            noisy(anchor_ori, cfg.noise_anchor_ori, keys[0]),
-            noisy(ang_vel, cfg.noise_base_ang_vel, keys[1]),
-            # The actor reads biased encoders; the critic the true joint positions
-            noisy(
-                joint_pos_rel + encoder_bias,
-                cfg.noise_joint_pos,
-                keys[2],
-            ),
-            noisy(joint_vel, cfg.noise_joint_vel, keys[3]),
+            self.motion,
+            self.clip_end,
+            frame,
+            cfg,
+            anchor_quat,
+            ang_vel,
+            joint_pos - self.default_pose + encoder_bias,
+            joint_vel,
             last_act,
         )
-        future = future_reference(
-            self.motion, self.clip_end, frame, self.cfg.future_frames
-        )
+        noise = jnp.pad(self.actor_noise, (0, actor.size - self.actor_noise.size))
+        actor = actor + jax.random.uniform(key, actor.shape, minval=-1) * noise
 
-        # Privileged critic
-        anchor_pos_b, _ = mu.subtract_frame_transforms(
-            anchor_pos,
+        # Privileged critic: the floating base state, the goal relative to the robot,
+        # and the normalized domain randomization
+        robot_goal = goal_window(
+            self.motion,
+            self.clip_end,
+            frame,
+            cfg,
             anchor_quat,
-            ref_motion.body_pos_w[anchor],
-            ref_motion.body_quat_w[anchor],
+            origin=(anchor_pos, anchor_quat),
         )
-        body_pos_b, body_quat_b = mu.subtract_frame_transforms(
-            jnp.broadcast_to(anchor_pos, robot_motion.body_pos_w.shape),
-            jnp.broadcast_to(anchor_quat, robot_motion.body_quat_w.shape),
-            robot_motion.body_pos_w,
-            robot_motion.body_quat_w,
+        context = jnp.where(
+            self.context_high > self.context_low,
+            (2 * context - self.context_high - self.context_low)
+            / (self.context_high - self.context_low),
+            0.0,
         )
         critic = jnp.concatenate(
             [
-                ref_motion.joint_pos,
-                ref_motion.joint_vel,
-                anchor_pos_b,
-                anchor_ori,
-                body_pos_b.reshape(-1),
-                mu.matrix_from_quat(body_quat_b)[..., :2].reshape(-1),
-                lin_vel,
-                ang_vel,
-                joint_pos_rel,
+                anchor_pos[2:],
+                projected_gravity(anchor_quat),
+                mu.quat_apply_inverse(anchor_quat, data.qvel[:3]),
+                data.qvel[3:6],  # body frame
+                joint_pos,
                 joint_vel,
-                last_act,
+                robot_goal,
+                context,
             ]
         )
-        actor = jnp.concatenate([actor, future])
-        critic = jnp.concatenate([critic, future])
 
         def clean(x):
             return jnp.clip(jnp.nan_to_num(x), -cfg.obs_clip, cfg.obs_clip).astype(
@@ -542,15 +561,14 @@ class TrackingEnv(ModelBasedEnvironment):
                 cfg.w_body_ori,
                 cfg.std_body_ori,
             ),
-            # World-frame velocities, not reanchored (as in BeyondMimic)
-            # TODO: decide on changing this?
+            # Velocities rotated into the robot's heading, as positions
             "body_lin_vel": exp_reward(
-                sq_dist(ref_motion.body_lin_vel_w, robot_motion.body_lin_vel_w),
+                sq_dist(reanchored_motion.body_lin_vel_w, robot_motion.body_lin_vel_w),
                 cfg.w_body_lin_vel,
                 cfg.std_body_lin_vel,
             ),
             "body_ang_vel": exp_reward(
-                sq_dist(ref_motion.body_ang_vel_w, robot_motion.body_ang_vel_w),
+                sq_dist(reanchored_motion.body_ang_vel_w, robot_motion.body_ang_vel_w),
                 cfg.w_body_ang_vel,
                 cfg.std_body_ang_vel,
             ),
@@ -574,14 +592,16 @@ class TrackingEnv(ModelBasedEnvironment):
         anchor_z_error = (
             ref_motion.body_pos_w[anchor, 2] - robot_motion.body_pos_w[anchor, 2]
         )
-        ee_z_error = (
-            reanchored_motion.body_pos_w[ee, 2] - robot_motion.body_pos_w[ee, 2]
-        )
-        return {
+        errors = {
             "bad_anchor_pos": jnp.abs(anchor_z_error) / cfg.anchor_pos_threshold,
             "bad_anchor_ori": jnp.abs(ori_error) / cfg.anchor_ori_threshold,
-            "bad_ee_pos": jnp.abs(ee_z_error) / cfg.ee_body_pos_threshold,
         }
+        if cfg.ee_termination:
+            ee_z_error = (
+                reanchored_motion.body_pos_w[ee, 2] - robot_motion.body_pos_w[ee, 2]
+            )
+            errors["bad_ee_pos"] = jnp.abs(ee_z_error) / cfg.ee_body_pos_threshold
+        return errors
 
     def _metrics(
         self,
@@ -629,56 +649,53 @@ def reanchor(ref_motion: Motion, robot_motion: Motion) -> Motion:
     )
 
 
-# TODO: decide if this should take in a yaw-invariant orientation?
-# TODO: This is just a concatenate wrapper, decide if necessary. It
-# does help enforce the right order, I suppose
 def actor_observation(
-    ref_joint_pos: jax.Array,
-    ref_joint_vel: jax.Array,
-    anchor_ori_6d: jax.Array,
+    motion: Motion,
+    clip_end: jax.Array,
+    frame: jax.Array,
+    cfg: TrackingConfig,
+    anchor_quat: jax.Array,
     base_ang_vel: jax.Array,
-    joint_pos: jax.Array,
+    joint_pos_rel: jax.Array,
     joint_vel: jax.Array,
     last_action: jax.Array,
 ) -> jax.Array:
-    return jnp.concatenate(
-        [
-            ref_joint_pos,
-            ref_joint_vel,
-            anchor_ori_6d,
-            base_ang_vel,
-            joint_pos,
-            joint_vel,
-            last_action,
-        ]
-    )
+    """The actor's input, before noise: projected gravity, IMU angular velocity, joint
+    positions (relative to the default pose) and velocities, the last action, and the
+    goal with its positions relative to the reference"""
+    goal = goal_window(motion, clip_end, frame, cfg, anchor_quat, origin=None)
+    proprio = [projected_gravity(anchor_quat), base_ang_vel, joint_pos_rel, joint_vel]
+    return jnp.concatenate([*proprio, last_action, goal])
 
 
-def future_reference(
-    motion: Motion, clip_end: jax.Array, frame: jax.Array, num: int
+def goal_window(
+    motion: Motion,
+    clip_end: jax.Array,
+    frame: jax.Array,
+    cfg: TrackingConfig,
+    robot_anchor_quat: jax.Array,
+    origin: tuple[jax.Array, jax.Array] | None,
 ) -> jax.Array:
-    """The next ``num`` reference frames (held at the end of the clip): anchor pose
-    relative to the current reference anchor's heading, and joint positions"""
-    if num == 0:
-        return jnp.zeros(0)
+    """SuperMimic's goal: ``cfg.goal_frames`` reference frames ``cfg.goal_stride``
+    apart, from the one the next reward scores (held at the end of the clip). Per
+    frame, joint positions and velocities, the anchor position in the ``origin``
+    frame (default: the reference anchor at the first goal frame), and the anchor
+    orientation relative to the robot's"""
     anchor = g1.ANCHOR_IDX
-    frames = jnp.minimum(frame + jnp.arange(1, num + 1), clip_end[frame])
-    ref, future = motion[frame], motion[frames]
-    heading = jnp.broadcast_to(mu.yaw_quat(ref.body_quat_w[anchor]), (num, 4))
-    pos = mu.quat_apply_inverse(
-        heading, future.body_pos_w[:, anchor] - ref.body_pos_w[anchor]
-    )
-    quat = mu.quat_mul(mu.quat_inv(heading), future.body_quat_w[:, anchor])
-    ori = mu.matrix_from_quat(quat)[..., :2].reshape(num, -1)
-    return jnp.concatenate([pos, ori, future.joint_pos], axis=-1).reshape(-1)
+    offsets = 1 + cfg.goal_stride * jnp.arange(cfg.goal_frames)
+    window = motion[jnp.minimum(frame + offsets, clip_end[frame])]
+    pos, quat = window.body_pos_w[:, anchor], window.body_quat_w[:, anchor]
+    origin_pos, origin_quat = (pos[0], quat[0]) if origin is None else origin
+    n = cfg.goal_frames
+    pos = mu.quat_apply_inverse(jnp.broadcast_to(origin_quat, (n, 4)), pos - origin_pos)
+    robot_inv = jnp.broadcast_to(mu.quat_inv(robot_anchor_quat), (n, 4))
+    ori = mu.matrix_from_quat(mu.quat_mul(robot_inv, quat))[..., :2].reshape(n, -1)
+    joints = [window.joint_pos, window.joint_vel]
+    return jnp.concatenate([*joints, pos, ori], axis=-1).reshape(-1)
 
 
-def anchor_orientation_6d(
-    ref_motion: Motion, robot_anchor_quat: jax.Array
-) -> jax.Array:
-    ref_quat = ref_motion.body_quat_w[g1.ANCHOR_IDX]
-    relative = mu.quat_mul(mu.quat_inv(robot_anchor_quat), ref_quat)
-    return mu.matrix_from_quat(relative)[..., :2].reshape(-1)
+def projected_gravity(quat: jax.Array) -> jax.Array:
+    return mu.quat_apply_inverse(quat, jnp.array([0.0, 0.0, -1.0]))
 
 
 def reference_state(
