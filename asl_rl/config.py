@@ -46,7 +46,9 @@ class PPOConfig:
     use_clipped_value_loss: bool = True
     """Whether to clip the value function / critic update (mirroring the policy / actor)"""
     symmetry_loss_coef: float = 0.0
-    """Symmetry loss coefficient for the actor. Requires the env to define mirrors (see asl_rl/mirror.py). 0=disabled"""
+    """Symmetry loss coefficient for the actor. Requires the env to define mirrors (see asl_rl/symmetry.py). 0=disabled"""
+    symmetric: bool = False
+    """Whether to keep the actor and critic exactly symmetric by tying their weights, rather than with a symmetry loss. Requires the env to define mirrors, and MLP actor and critic with even hidden widths"""
 
     # Policy
     init_std: float = 1.0
@@ -77,6 +79,9 @@ class PPOConfig:
         assert self.save_interval >= 0
         assert self.lr_min <= self.lr_max
         assert self.symmetry_loss_coef >= 0.0
+        assert not (self.symmetric and self.symmetry_loss_coef > 0.0), (
+            "a symmetric policy has no symmetry loss"
+        )
         assert self.init_std > 0.0
         assert self.num_envs % self.num_devices == 0
         batch_size_per_device = self.num_steps_per_env * self.num_envs_per_device
@@ -88,7 +93,7 @@ class PPOConfig:
 
     @property
     def use_symmetry(self) -> bool:
-        return self.symmetry_loss_coef > 0.0
+        return self.symmetric or self.symmetry_loss_coef > 0.0
 
     @classmethod
     def from_dict(cls, cfg: dict[str, Any]) -> "PPOConfig":

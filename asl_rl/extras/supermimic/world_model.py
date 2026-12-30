@@ -22,8 +22,8 @@ import jax.numpy as jnp
 from flax.linen.initializers import zeros
 
 from asl_rl.extras import math_utils as mu
-from asl_rl.mirror import PSEUDOVECTOR, VECTOR, Mirror
 from asl_rl.normalizer import NORMALIZATION_EPS, Normalizer
+from asl_rl.symmetry import PSEUDOVECTOR, VECTOR, Mirror
 
 # Lower bounds on the scale of each error (position, rotation, linear and angular
 # velocity, joint position, joint velocity), so that dims that barely change in the

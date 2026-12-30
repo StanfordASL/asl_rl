@@ -20,7 +20,7 @@ from asl_rl.extras import math_utils as mu
 from asl_rl.extras.adaptive_sampling import AdaptiveSampler
 from asl_rl.extras.motion import Motion
 from asl_rl.extras.supermimic import ModelBasedEnvironment, ModelState
-from asl_rl.mirror import PSEUDOVECTOR, ROTATION_6D, VECTOR, Mirror, joint_mirror
+from asl_rl.symmetry import PSEUDOVECTOR, ROTATION_6D, VECTOR, Mirror, joint_mirror
 
 
 @dataclass(frozen=True)

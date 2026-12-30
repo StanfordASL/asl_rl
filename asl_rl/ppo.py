@@ -7,9 +7,9 @@ import jax.numpy as jnp
 import optax
 from flax.training.train_state import TrainState
 
+from asl_rl import symmetry
 from asl_rl.config import PPOConfig
 from asl_rl.env import DEVICE_AXIS, Observation
-from asl_rl.mirror import Mirror, mirror_tree
 from asl_rl.normalizer import Normalizer
 
 
@@ -138,7 +138,7 @@ def loss_fn(
     apply_fn: Callable,
     batch: Batch,
     cfg: PPOConfig,
-    action_mirror: Mirror | None = None,
+    action_mirror: symmetry.Mirror | None = None,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
     new_mean, new_std, new_value = apply_fn(
         {"params": params}, batch.norm_obs.actor, batch.norm_obs.critic
@@ -182,7 +182,7 @@ def loss_fn(
         "kl": kl,
     }
 
-    if cfg.use_symmetry:
+    if cfg.symmetry_loss_coef > 0.0:
         mirror_mean, _, _ = apply_fn(
             {"params": params},
             batch.norm_mirror_obs.actor,
@@ -204,14 +204,18 @@ def normalize_advantages(advantages: jax.Array) -> jax.Array:
     return (advantages - mean) / (jnp.sqrt(variance) + 1e-8)
 
 
-def make_optimizer(cfg: PPOConfig) -> optax.GradientTransformation:
-    """Adam with global gradient norm clipping and (optional) adaptive learning rate"""
+def make_optimizer(cfg: PPOConfig, mirrors=None) -> optax.GradientTransformation:
+    """Adam with global gradient norm clipping and (optional) adaptive learning rate
+
+    For a symmetric network, `mirrors` describes its params, to keep them tied (see
+    symmetry.tie)"""
 
     def make_tx(learning_rate):
-        return optax.chain(
+        tx = optax.chain(
             optax.clip_by_global_norm(cfg.max_grad_norm),
             optax.adam(learning_rate, eps=1e-5),
         )
+        return optax.chain(symmetry.tie_updates(mirrors), tx) if mirrors else tx
 
     if cfg.schedule == "adaptive":
         # Expose the learning rate in opt_state.hyperparams so it can be updated
@@ -246,7 +250,7 @@ def _sgd_update(
     batch: Batch,
     key: jax.Array,
     cfg: PPOConfig,
-    action_mirror: Mirror | None = None,
+    action_mirror: symmetry.Mirror | None = None,
 ) -> tuple[TrainState, dict[str, jax.Array]]:
     # Flatten (num_steps, num_envs, *) into a single batch axis
     batch_size = batch.value_target.shape[0] * batch.value_target.shape[1]
@@ -300,7 +304,7 @@ def update(
     rollout: Transition,
     key: jax.Array,
     cfg: PPOConfig,
-    mirrors: tuple[Observation, Mirror] | None = None,
+    mirrors: tuple[Observation, symmetry.Mirror] | None = None,
 ) -> tuple[TrainState, Normalizer, dict[str, jax.Array]]:
     advantages, value_targets = calculate_gae(
         rewards=rollout.reward,
@@ -315,9 +319,10 @@ def update(
     if cfg.use_symmetry:
         assert mirrors is not None
         obs_mirror, action_mirror = mirrors
-        # Mirror in raw obs space (before normalization), over (num_steps, num_envs)
-        mirror_obs = mirror_tree(obs_mirror, rollout.obs)
-        norm_mirror_obs = normalizer.normalize(mirror_obs)
+        # Mirror in raw obs space (before normalization)
+        mirror_obs = symmetry.mirror_tree(obs_mirror, rollout.obs)
+        if cfg.symmetry_loss_coef > 0.0:
+            norm_mirror_obs = normalizer.normalize(mirror_obs)
     batch = Batch(
         norm_obs=normalizer.normalize(rollout.obs),
         policy_output=rollout.policy_output,

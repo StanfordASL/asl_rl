@@ -5,7 +5,7 @@ from typing import Any, NamedTuple
 import jax
 
 from asl_rl.env import Environment, Observation, State
-from asl_rl.mirror import Mirror
+from asl_rl.symmetry import Mirror
 
 
 class ModelState(NamedTuple):

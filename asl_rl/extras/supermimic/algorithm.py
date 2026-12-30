@@ -9,13 +9,12 @@ import jax.numpy as jnp
 import optax
 from flax.training.train_state import TrainState
 
+from asl_rl import symmetry
 from asl_rl.env import DEVICE_AXIS
-from asl_rl.extras import equivariance
 from asl_rl.extras.supermimic.config import SuperMimicConfig
 from asl_rl.extras.supermimic.env import ModelBasedEnvironment, ModelState
 from asl_rl.extras.supermimic.replay_buffer import ReplayBuffer
 from asl_rl.extras.supermimic.world_model import WorldModel
-from asl_rl.mirror import Mirror
 from asl_rl.normalizer import Normalizer
 
 
@@ -74,7 +73,7 @@ def update_world_model(
     key: jax.Array,
     world_model: WorldModel,
     cfg: SuperMimicConfig,
-    mirrors: tuple[Mirror, Mirror] | None = None,
+    mirrors: tuple[symmetry.Mirror, symmetry.Mirror] | None = None,
 ) -> tuple[TrainingState, dict[str, jax.Array]]:
     """cfg.wm_num_updates steps of open-loop prediction over replay buffer windows.
     `mirrors`: the network's, to keep its normalizer symmetric"""
@@ -97,7 +96,7 @@ def update_world_model(
         )
         if mirrors is not None:
             wm_in, wm_out = mirrors
-            wm_normalizer = equivariance.symmetrize_normalizer(
+            wm_normalizer = symmetry.symmetrize_normalizer(
                 wm_normalizer, {"input": wm_in, "target": wm_out, "increment": wm_out}
             )
 

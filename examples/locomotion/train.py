@@ -21,6 +21,11 @@ def main():
     parser.add_argument("--terrain", action="store_true", help="Train on bumpy terrain")
     parser.add_argument("--amp", action="store_true", help="Train with a motion prior")
     parser.add_argument(
+        "--symmetry-loss",
+        action="store_true",
+        help="Encourage symmetry with a loss, instead of exactly symmetric networks",
+    )
+    parser.add_argument(
         "--motion-dir", type=str, help="Retargeted BONES-SEED, for --amp"
     )
     parser.add_argument(
@@ -45,7 +50,8 @@ def main():
         entropy_coef=0.01,
         value_loss_coef=1.0,
         use_clipped_value_loss=True,
-        symmetry_loss_coef=1.0,
+        symmetry_loss_coef=1.0 if args.symmetry_loss else 0.0,
+        symmetric=not args.symmetry_loss,
         obs_normalization=True,
         save_interval=500,
         seed=args.seed,

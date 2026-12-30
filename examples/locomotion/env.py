@@ -17,7 +17,7 @@ from terrain import BumpyTerrain
 
 from asl_rl import Environment, Mirror, Observation
 from asl_rl.extras import math_utils as mu
-from asl_rl.mirror import PSEUDOVECTOR, VECTOR, joint_mirror
+from asl_rl.symmetry import PSEUDOVECTOR, VECTOR, joint_mirror
 
 
 @dataclass(frozen=True)

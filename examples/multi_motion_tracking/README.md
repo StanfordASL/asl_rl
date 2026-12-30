@@ -11,7 +11,7 @@ On top of the tracking example, this example adds:
   - Foot friction from 0.3 to 1.2, and each env keeps its domain randomization across episodes, as SuperMimic's (mjlab) startup events
 - **Model-based training**: the env implements the extra methods needed by `asl_rl/extras/supermimic`
 - **Pelvis anchor**: the reference is anchored to the pelvis rather than the torso (as in SuperMimic and XMimic). The pelvis is the root of the world model's state, and where the IMU is, so the anchor's reward and termination terms don't depend on the waist joints. In a short test, this gave slightly lower tracking errors (about 0.25 cm) and fewer failed clips early on
-- **Left-right symmetry**: the env also gives the Mirrors (see [`asl_rl/mirror.py`](../../asl_rl/mirror.py)) of its observations, actions and sim parameters, so the actor, critic and world model can be kept exactly symmetric (see below)
+- **Left-right symmetry**: the env also gives the Mirrors (see [`asl_rl/symmetry.py`](../../asl_rl/symmetry.py)) of its observations, actions and sim parameters, so the actor, critic and world model can be kept exactly symmetric (see below)
 
 ## SuperMimic
 
@@ -48,7 +48,7 @@ To evaluate, we play each clip in full from its first frame (8 times each, as th
 (The failed clips vary by about ±1.5 of 40 between seeds and checkpoints, so smaller differences are noise.)
 
 - **Muon**: the weight matrices of the actor, critic and world model are trained with [Muon](https://kellerjordan.github.io/posts/muon/) (`optax.contrib.muon`), as in XMimic, rather than Adam (measured here with Muon on the hidden layers of the actor and world model only; see below for all layers). This is the biggest single speedup: the return Adam reaches at about 27000 iterations, Muon reaches by about 5000. Using Muon only for the actor gives most of this, and trains about 12% faster
-- **Symmetry**: with `symmetric=True`, the actor, critic and world model are kept exactly left-right equivariant (see [`asl_rl/extras/equivariance.py`](../../asl_rl/extras/equivariance.py)), as in XMimic: the weights are tied in mirrored pairs at initialization, the gradients are projected onto the tied weights, and the observation normalizers are symmetrized. This costs no training time, and learns faster early on (5 rather than 15 failed clips after 2000 iterations)
+- **Symmetry**: with `symmetric=True`, the actor, critic and world model are kept exactly left-right equivariant (see [`asl_rl/symmetry.py`](../../asl_rl/symmetry.py)), as in XMimic: the weights are tied in mirrored pairs at initialization, the gradients are projected onto the tied weights, and the observation normalizers are symmetrized. This costs no training time, and learns faster early on (5 rather than 15 failed clips after 2000 iterations)
 - **Clipping the state gradients**: XMimic also clips each imagined rollout's gradient at each step, to a multiple of the batch's RMS. On top of the above, this gave noticeably lower tracking errors (2.5 rather than 3.0 cm, and 2.7 rather than 3.2 cm on the held-out clips), but no fewer failures (24.5 of the held-out clips), so we left it out
 
 **Faster training.** This example now trains at about 56000 env steps per second (5000 iterations in about 12 minutes), rather than 27500, with the same results. On 5000-iteration runs (evaluated every 500 iterations, 4 times per clip):

@@ -8,7 +8,9 @@ This example trains a Unitree G1 to walk on flat or bumpy terrain, following a b
 python examples/locomotion/train.py
 ```
 
-As with the tracking example, you may want to adjust the number of envs and GPUs, e.g. `--num-envs 16384 --num-gpus 4`. Though, this policy trained just fine on a single 4090 GPU at around 290k steps/second, taking about 70 minutes total for 20k iterations
+As with the tracking example, you may want to adjust the number of envs and GPUs, e.g. `--num-envs 16384 --num-gpus 4`. Though, this policy trained just fine on a single 4090 GPU at around 305k steps/second, taking about 65 minutes total for 20k iterations
+
+The actor and critic are exactly left-right symmetric, by tying their weights (see [`asl_rl/symmetry.py`](../../asl_rl/symmetry.py)). Compared with a symmetry loss (`--symmetry-loss`, which only encourages a symmetric policy), this reached a higher return sooner (81.5 rather than 75.2 after 5k iterations, and 86.7 rather than 83.3 after 20k), tracked the commands about as well (0.180 rather than 0.184 m/s linear and 0.085 rather than 0.091 rad/s yaw rate error, with no falls for either), turns equally in both directions, and trains about 7% faster. A policy that is exactly symmetric can't break the symmetry of a perfectly symmetric standing robot by itself, but in practice the sim does, and it starts walking normally
 
 ### Bumpy terrain
 

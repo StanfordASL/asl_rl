@@ -39,7 +39,7 @@ class SuperMimicConfig:
     """Gradient clipping (by global norm) of the policy, critic and world model"""
     symmetric: bool = False
     """Keep the actor, critic and world model exactly left-right equivariant, by tying
-    their weights (see asl_rl/extras/equivariance.py), rather than with a symmetry
+    their weights (see asl_rl/symmetry.py), rather than with a symmetry
     loss. Needs env.mirrors()"""
     gamma: float = 0.99
     lam: float = 0.95

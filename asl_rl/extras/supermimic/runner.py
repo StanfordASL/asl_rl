@@ -13,15 +13,14 @@ from flax.training.train_state import TrainState
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
+from asl_rl import symmetry
 from asl_rl.env import DEVICE_AXIS, ENV_AXIS, Observation, State, step_with_autoreset
-from asl_rl.extras import equivariance
 from asl_rl.extras.supermimic import algorithm
 from asl_rl.extras.supermimic.algorithm import TrainingState
 from asl_rl.extras.supermimic.config import SuperMimicConfig
 from asl_rl.extras.supermimic.env import ModelBasedEnvironment
 from asl_rl.extras.supermimic.replay_buffer import ReplayBuffer
 from asl_rl.extras.supermimic.world_model import WorldModel
-from asl_rl.mirror import Mirror
 from asl_rl.model import MLP
 from asl_rl.normalizer import Normalizer
 from asl_rl.runner import EpisodeStats
@@ -115,7 +114,7 @@ class SuperMimicRunner:
             obs_mirror, action_mirror = env.mirrors()
             self.mirrors = {
                 "actor": (obs_mirror.actor, action_mirror),
-                "critic": (obs_mirror.critic, Mirror.identity(1)),
+                "critic": (obs_mirror.critic, symmetry.Mirror.identity(1)),
                 "world_model": world_model.mirrors(
                     action_mirror, env.sim_params_mirror()
                 ),
@@ -172,9 +171,10 @@ class SuperMimicRunner:
 
     def _train_state(self, name: str, apply_fn, params, tx) -> TrainState:
         """A network's TrainState. With symmetric training, its weights are tied to be
-        exactly symmetric (see asl_rl/extras/equivariance.py)"""
+        exactly symmetric (see asl_rl/symmetry.py)"""
         if self.mirrors is not None:
-            params, tx = equivariance.tie(params, tx, *self.mirrors[name])
+            params = symmetry.tie(params, self.mirrors[name], init=True)
+            tx = optax.chain(symmetry.tie_updates(self.mirrors[name]), tx)
         return TrainState.create(apply_fn=apply_fn, params=params, tx=tx)
 
     # Vectorized env #
@@ -242,7 +242,7 @@ class SuperMimicRunner:
         )
         normalizer = training.normalizer.update(rollout[0])
         if self.mirrors is not None:
-            normalizer = equivariance.symmetrize_normalizer(
+            normalizer = symmetry.symmetrize_normalizer(
                 normalizer,
                 Observation(self.mirrors["actor"][0], self.mirrors["critic"][0]),
             )

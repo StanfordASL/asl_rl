@@ -5,7 +5,7 @@ from typing import Any, NamedTuple
 import jax
 import jax.numpy as jnp
 
-from asl_rl.mirror import Mirror
+from asl_rl.symmetry import Mirror
 
 State = Any  # Pytree, defined on a per-env basis
 
@@ -112,9 +112,8 @@ class Environment:
         """The env's left-right symmetry: how its observations and actions mirror
         [advanced feature]
 
-        Note that this only applies if symmetry is enabled in the PPO config (or for
-        exactly symmetric networks, see asl_rl/extras/equivariance.py). See also:
-        asl_rl/mirror.py
+        Note that this only applies if symmetry is enabled in the PPO config (a
+        symmetry loss or exactly symmetric networks). See also: asl_rl/symmetry.py
 
         Returns:
             obs_mirror (Observation): A Mirror of each observation array

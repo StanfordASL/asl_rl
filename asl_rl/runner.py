@@ -12,7 +12,7 @@ from flax.training.train_state import TrainState
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
-from asl_rl import ppo
+from asl_rl import ppo, symmetry
 from asl_rl.config import PPOConfig
 from asl_rl.env import (
     DEVICE_AXIS,
@@ -139,7 +139,7 @@ class OnPolicyRunner:
         )
         _check_actor_critic_shapes(actor, critic, obs_template, env.action_dim)
 
-        # The (observation, action) Mirrors, for the symmetry loss
+        # The (observation, action) Mirrors, for symmetric training
         self.mirrors = None
         if self.cfg.use_symmetry:
             check_mirrors(env)
@@ -147,10 +147,23 @@ class OnPolicyRunner:
 
         self.key, init_key = jax.random.split(self.key)
         variables = network.init(init_key, obs_template.actor, obs_template.critic)
+        params = variables["params"]
+        param_mirrors = None
+        if self.cfg.symmetric:
+            # Tie the actor and critic (a mirrored state has the same value) to be
+            # exactly symmetric, and the action std to be the same on mirrored joints
+            assert type(actor) is MLP and type(critic) is MLP
+            obs_mirror, action_mirror = self.mirrors
+            param_mirrors = {
+                "actor": (obs_mirror.actor, action_mirror),
+                "critic": (obs_mirror.critic, symmetry.Mirror.identity(1)),
+                "log_std": action_mirror.unsigned(),
+            }
+            params = symmetry.tie(params, param_mirrors, init=True)
         self.train_state = TrainState.create(
             apply_fn=network.apply,
-            params=variables["params"],
-            tx=ppo.make_optimizer(self.cfg),
+            params=params,
+            tx=ppo.make_optimizer(self.cfg, param_mirrors),
         )
 
         self.normalizer = Normalizer.create(
