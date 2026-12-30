@@ -12,16 +12,15 @@ import jax
 import jax.numpy as jnp
 import mujoco
 import numpy as np
-from adaptive_sampling import AdaptiveSampler
 from flax import struct
-from motion import Motion
 from mujoco import mjx
 
 from asl_rl import ENV_AXIS, Observation
-from asl_rl import symmetry as sym
+from asl_rl.extras import equivariance as sym
 from asl_rl.extras import math_utils as mu
-from asl_rl.extras.supermimic import ModelBasedEnvironment, Snapshot
-from asl_rl.extras.world_model import FloatingBase
+from asl_rl.extras.adaptive_sampling import AdaptiveSampler
+from asl_rl.extras.motion import Motion
+from asl_rl.extras.supermimic import ModelBasedEnvironment, ModelState
 
 
 @dataclass(frozen=True)
@@ -132,7 +131,8 @@ class TrackingState:
 
 @struct.dataclass
 class ModelTask:
-    """What observations and rewards need, besides the physics (for model-based training)"""
+    """What observations and rewards need, besides qpos and qvel (for model-based
+    training)"""
 
     frame: jax.Array
     last_act: jax.Array
@@ -195,7 +195,7 @@ class TrackingEnv(ModelBasedEnvironment):
                 jnp.zeros(nu),
             ]
         )
-        # Domain randomization ranges (layout of _context), to normalize the critic's
+        # Domain randomization ranges (layout of _sim_params), to normalize the critic's
         com_half = np.array(cfg.dr_com_offset_half)
         ranges = [
             (-com_half, com_half),
@@ -206,8 +206,10 @@ class TrackingEnv(ModelBasedEnvironment):
             ),
             ([cfg.action_delay_substeps[0]], [cfg.action_delay_substeps[1]]),
         ]
-        self.context_low = jnp.concatenate([jnp.asarray(lo, float) for lo, _ in ranges])
-        self.context_high = jnp.concatenate(
+        self.sim_params_low = jnp.concatenate(
+            [jnp.asarray(lo, float) for lo, _ in ranges]
+        )
+        self.sim_params_high = jnp.concatenate(
             [jnp.asarray(hi, float) for _, hi in ranges]
         )
 
@@ -291,7 +293,7 @@ class TrackingEnv(ModelBasedEnvironment):
             ),
             dr_params=dr_params,
             sampler_failure_ema=failure_ema,
-            # The first reading, repeated with fresh noise, as model_observation pads
+            # The first reading, repeated with fresh noise, as model_start pads
             sensors=jax.vmap(self._sensors, (None, None, None, 0))(
                 data,
                 jnp.zeros(self.nu),
@@ -372,18 +374,19 @@ class TrackingEnv(ModelBasedEnvironment):
         data, _ = jax.lax.scan(substep, data, jnp.arange(self.n_substeps))
         return mjx.forward(model, data)  # refresh xpos, sensors, ... for the obs
 
-    # Model-based training (see asl_rl/extras/supermimic.py) #
+    # Model-based training (see asl_rl/extras/supermimic) #
 
-    def model_snapshot(self, state: TrackingState) -> Snapshot:
-        return Snapshot(
-            physics=FloatingBase(state.data.qpos, state.data.qvel),
-            context=self._context(state),
+    def model_state(self, state: TrackingState) -> ModelState:
+        return ModelState(
+            qpos=state.data.qpos,
+            qvel=state.data.qvel,
+            sim_params=self._sim_params(state),
             task=ModelTask(
                 self._frame(state), state.last_act, state.dr_params.encoder_bias
             ),
         )
 
-    def _context(self, state: TrackingState) -> jax.Array:
+    def _sim_params(self, state: TrackingState) -> jax.Array:
         # Everything else that the dynamics depend on
         dr = state.dr_params
         return jnp.concatenate(
@@ -396,7 +399,7 @@ class TrackingEnv(ModelBasedEnvironment):
         )
 
     def mirrors(self) -> tuple[Observation, sym.Mirror, sym.Mirror]:
-        # Left-right mirror maps, matching the layouts of _get_obs and _context
+        # Left-right mirror maps, matching the layouts of _get_obs and _sim_params
         joints, one = self.joint_mirror, sym.Mirror.identity(1)
         goal = sym.Mirror.concat(joints, joints, sym.VECTOR, sym.ROTATION_6D)
         goal = goal.repeat(self.cfg.goal_frames)
@@ -409,7 +412,7 @@ class TrackingEnv(ModelBasedEnvironment):
         )
         actor = sym.Mirror.concat(sensors.repeat(self.cfg.history_length), goal)
         # COM offset, foot friction, encoder bias, action delay
-        context = sym.Mirror.concat(sym.VECTOR, one, joints, one)
+        sim_params = sym.Mirror.concat(sym.VECTOR, one, joints, one)
         critic = sym.Mirror.concat(
             one,  # root height
             sym.VECTOR,  # projected gravity, linear velocity
@@ -418,35 +421,36 @@ class TrackingEnv(ModelBasedEnvironment):
             joints,  # joint pos, vel
             joints,
             goal,
-            context,
+            sim_params,
         )
-        return Observation(actor=actor, critic=critic), joints, context
+        return Observation(actor=actor, critic=critic), joints, sim_params
 
-    def model_observation(
-        self, key: jax.Array, snapshots: Snapshot
-    ) -> tuple[Observation, Snapshot]:
-        # The sensor history of the snapshots, with fresh noise
-        datas = jax.vmap(self._kinematics)(snapshots.physics)
+    def model_start(
+        self, key: jax.Array, window: ModelState
+    ) -> tuple[Observation, ModelState]:
+        # The sensor history of the window, with fresh noise
+        datas = jax.vmap(self._kinematics)(window.qpos, window.qvel)
         keys = jax.random.split(key, self.history_length)
-        task = snapshots.task
+        task = window.task
         sensors = jax.vmap(self._sensors)(datas, task.last_act, task.encoder_bias, keys)
-        snapshot, data = jax.tree.map(lambda x: x[-1], (snapshots, datas))
-        snapshot = snapshot._replace(task=snapshot.task.replace(sensors=sensors))
-        obs = self._get_obs(data, snapshot.task.frame, sensors, snapshot.context)
-        return obs, snapshot
+        state, data = jax.tree.map(lambda x: x[-1], (window, datas))
+        state = state._replace(task=state.task.replace(sensors=sensors))
+        obs = self._get_obs(data, state.task.frame, sensors, state.sim_params)
+        return obs, state
 
     def model_step(
         self,
         key: jax.Array,
-        snapshot: Snapshot,
+        state: ModelState,
         action: jax.Array,
-        physics: FloatingBase,
-    ) -> tuple[Observation, Snapshot, jax.Array, jax.Array]:
-        # As in step, but on the predicted physics, and with smooth terminations
-        cfg, task = self.cfg, snapshot.task
+        qpos: jax.Array,
+        qvel: jax.Array,
+    ) -> tuple[Observation, ModelState, jax.Array, jax.Array]:
+        # As in step, but on the predicted state, and with smooth terminations
+        cfg, task = self.cfg, state.task
         frame = jnp.minimum(task.frame + 1, self.clip_end[task.frame])
         ref_motion = self.motion[frame]
-        data = self._kinematics(physics)
+        data = self._kinematics(qpos, qvel)
         robot_motion = self._data_to_robot_motion(data)
         reanchored_motion = reanchor(ref_motion, robot_motion)
         terms = self._reward_terms(
@@ -460,24 +464,25 @@ class TrackingEnv(ModelBasedEnvironment):
         survival = jnp.prod(jax.nn.sigmoid((1.0 - errors) / cfg.termination_softness))
         sensors = self._sensors(data, action, task.encoder_bias, key)
         sensors = jnp.concatenate([task.sensors[1:], sensors[None]])
-        next_snapshot = snapshot._replace(
-            physics=physics,
+        next_state = state._replace(
+            qpos=qpos,
+            qvel=qvel,
             task=task.replace(frame=frame, last_act=action, sensors=sensors),
         )
-        obs = self._get_obs(data, frame, sensors, snapshot.context)
-        return obs, next_snapshot, reward, 1.0 - survival
+        obs = self._get_obs(data, frame, sensors, state.sim_params)
+        return obs, next_state, reward, 1.0 - survival
 
-    def _kinematics(self, physics: FloatingBase) -> mjx.Data:
+    def _kinematics(self, qpos: jax.Array, qvel: jax.Array) -> mjx.Data:
         # Body poses, velocities, and sensors of a (predicted) state, differentiably
         model, data = self.mjx_model_jax, self.data_template_jax
-        data = data.replace(qpos=physics.qpos, qvel=physics.qvel)
+        data = data.replace(qpos=qpos, qvel=qvel)
         for fn in (mjx.kinematics, mjx.com_pos, mjx.com_vel, mjx.sensor_pos):
             data = fn(model, data)
         return mjx.sensor_vel(model, data)
 
     def _state_obs(self, state: TrackingState) -> Observation:
         return self._get_obs(
-            state.data, self._frame(state), state.sensors, self._context(state)
+            state.data, self._frame(state), state.sensors, self._sim_params(state)
         )
 
     def _sensors(
@@ -505,7 +510,7 @@ class TrackingEnv(ModelBasedEnvironment):
         data: mjx.Data,
         frame: jax.Array,
         sensors: jax.Array,
-        context: jax.Array,
+        sim_params: jax.Array,
     ) -> Observation:
         cfg = self.cfg
         pelvis = self.body_ids[g1.ANCHOR_IDX]  # the anchor and the floating base
@@ -527,10 +532,10 @@ class TrackingEnv(ModelBasedEnvironment):
             anchor_quat,
             origin=(anchor_pos, anchor_quat),
         )
-        context = jnp.where(
-            self.context_high > self.context_low,
-            (2 * context - self.context_high - self.context_low)
-            / (self.context_high - self.context_low),
+        sim_params = jnp.where(
+            self.sim_params_high > self.sim_params_low,
+            (2 * sim_params - self.sim_params_high - self.sim_params_low)
+            / (self.sim_params_high - self.sim_params_low),
             0.0,
         )
         critic = jnp.concatenate(
@@ -542,7 +547,7 @@ class TrackingEnv(ModelBasedEnvironment):
                 joint_pos,
                 joint_vel,
                 robot_goal,
-                context,
+                sim_params,
             ]
         )
 

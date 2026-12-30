@@ -58,6 +58,7 @@ def load_demos(
     motion_dir: str | Path, metadata: str | Path, env: LocomotionEnv
 ) -> jax.Array:
     """AMP features for every transition in the clips, and their mirror images"""
+    # TODO: consider adding a load_qpos function to motion.py and reusing it here
     vmap_features = jax.vmap(amp_features, in_axes=(0, 0, None))
     demos = []
     for name in select_clips(metadata):

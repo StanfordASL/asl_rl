@@ -24,9 +24,9 @@ from env import (
     anchor_orientation_6d,
     reference_state,
 )
-from motion import Motion
 
 from asl_rl import latest_checkpoint, load_policy
+from asl_rl.extras.motion import Motion
 
 
 def main():

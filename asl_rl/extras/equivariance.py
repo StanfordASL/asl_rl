@@ -1,5 +1,8 @@
 """Exact left-right symmetry of MLPs, by tying their weights
 
+(Rather than PPO's symmetry loss, PPOConfig.symmetry_loss_coef, which only pushes the
+policy towards symmetric actions.)
+
 A robot that is symmetric under the sagittal mirror (y -> -y) should act the same
 way on a mirrored situation. With a mirror map of each network's input and output,
 a signed permutation P x = sign * x[perm], we keep the network exactly equivariant:
@@ -9,7 +12,7 @@ a signed permutation P x = sign * x[perm], we keep the network exactly equivaria
 Hidden units come in mirror pairs (unit i with unit i + width / 2), which commutes
 with elementwise activations and LayerNorm. A Dense kernel W (in, out) then has to
 satisfy W[j, o] = s_in[j] s_out[o] W[p_in[j], p_out[o]]. We project the initial
-params onto these ties, and every gradient before the optimizer step (Adam is
+params onto these ties (tie_params), and every gradient before the optimizer step (tie_gradients; Adam is
 elementwise and Muon a matrix polynomial, so both keep tied updates tied). The
 observation normalizer is symmetrized after each update.
 
@@ -116,7 +119,7 @@ def _layer_mirrors(params, in_mirror: Mirror, out_mirror: Mirror) -> dict:
     return outputs
 
 
-def project(params, in_mirror: Mirror, out_mirror: Mirror, init: bool = False):
+def tie_params(params, in_mirror: Mirror, out_mirror: Mirror, init: bool = False):
     """The nearest equivariant params of a flax MLP (Dense_i, optional LayerNorm_i)
 
     With init=True, the result is rescaled so that randomly initialized weights keep
@@ -140,11 +143,11 @@ def project(params, in_mirror: Mirror, out_mirror: Mirror, init: bool = False):
     }
 
 
-def project_gradients(in_mirror: Mirror, out_mirror: Mirror):
+def tie_gradients(in_mirror: Mirror, out_mirror: Mirror):
     """An optax transformation that keeps an MLP's params tied: chain it first"""
 
     def update(updates, state, params=None):
-        return project(updates, in_mirror, out_mirror), state
+        return tie_params(updates, in_mirror, out_mirror), state
 
     return optax.GradientTransformation(lambda params: optax.EmptyState(), update)
 

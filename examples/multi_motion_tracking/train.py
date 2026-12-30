@@ -12,8 +12,7 @@ os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.95")
 from env import TrackingConfig, TrackingEnv
 
 from asl_rl import MLP
-from asl_rl.extras.supermimic import SuperMimicConfig, SuperMimicRunner
-from asl_rl.extras.world_model import WorldModel
+from asl_rl.extras.supermimic import SuperMimicConfig, SuperMimicRunner, WorldModel
 from asl_rl.wandb_utils import Logger
 
 

@@ -5,7 +5,8 @@ We assume that a motion is stored in the frax.ik .npz format, with:
 - fps: the frame rate of q
 - joint_names: (nj,) the joint order of q[:, 7:]
 
-On load, q is reordered to the model's joint order and resampled to 50 Hz, and
+On load, q is reordered to the model's joint order and resampled to 50 Hz (FPS: the
+control rate of the tracking examples), and
 the BeyondMimic reference terms are derived from it:
 - joint_pos: q[:, 7:]
 - joint_vel: finite differences of joint_pos
@@ -56,6 +57,21 @@ class Motion:
         q = np.concatenate([q[:, :7], q[:, [7 + names.index(n) for n in joints]]], 1)
         arrays = reference_terms(model, resample(q, fps), np.asarray(body_ids))
         return cls(**{k: jnp.asarray(v, dtype=jnp.float32) for k, v in arrays.items()})
+
+    @classmethod
+    def load_clips(
+        cls,
+        motion_files: Sequence[str | Path],
+        model: mujoco.MjModel,
+        body_ids: Sequence[int],
+    ) -> tuple["Motion", jax.Array]:
+        """Load several motions, concatenated in time, and the last frame of the clip
+        that each frame belongs to"""
+        clips = [cls.load(f, model, body_ids) for f in motion_files]
+        motion = jax.tree.map(lambda *x: jnp.concatenate(x), *clips)
+        lengths = [clip.num_frames for clip in clips]
+        clip_end = np.repeat(np.cumsum(lengths) - 1, lengths)
+        return motion, jnp.asarray(clip_end, dtype=jnp.int32)
 
     @property
     def num_frames(self) -> int:

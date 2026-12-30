@@ -19,9 +19,9 @@ import mujoco
 import mujoco.viewer
 import numpy as np
 from env import TrackingConfig, actor_observation, reference_state, sensor_observation
-from motion import Motion
 
 from asl_rl import latest_checkpoint, load_policy
+from asl_rl.extras.motion import Motion
 
 
 def main():
