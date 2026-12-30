@@ -16,11 +16,11 @@ from flax import struct
 from mujoco import mjx
 
 from asl_rl import ENV_AXIS, Observation
-from asl_rl.extras import equivariance as sym
 from asl_rl.extras import math_utils as mu
 from asl_rl.extras.adaptive_sampling import AdaptiveSampler
 from asl_rl.extras.motion import Motion
 from asl_rl.extras.supermimic import ModelBasedEnvironment, ModelState
+from asl_rl.mirror import PSEUDOVECTOR, ROTATION_6D, VECTOR, Mirror, joint_mirror
 
 
 @dataclass(frozen=True)
@@ -170,7 +170,11 @@ class TrackingEnv(ModelBasedEnvironment):
         self.nu = model.nu
 
         self.default_pose = jnp.array(model.keyframe("home").qpos[7:])
-        self.joint_mirror = sym.joint_mirror(model)
+        # Left-right mirroring of the joints, from their positions and axes
+        data = mujoco.MjData(model)
+        mujoco.mj_forward(model, data)
+        hinges = np.flatnonzero(model.jnt_type == mujoco.mjtJoint.mjJNT_HINGE)
+        self.joint_mirror = joint_mirror(data.xanchor[hinges], data.xaxis[hinges])
         self.action_scale = jnp.array(g1.ACTION_SCALE)
         self.soft_lowers, self.soft_uppers = soft_joint_limits(
             model, cfg.soft_joint_pos_limit_factor
@@ -398,32 +402,35 @@ class TrackingEnv(ModelBasedEnvironment):
             ]
         )
 
-    def mirrors(self) -> tuple[Observation, sym.Mirror, sym.Mirror]:
-        # Left-right mirror maps, matching the layouts of _get_obs and _sim_params
-        joints, one = self.joint_mirror, sym.Mirror.identity(1)
-        goal = sym.Mirror.concat(joints, joints, sym.VECTOR, sym.ROTATION_6D)
+    def mirrors(self) -> tuple[Observation, Mirror]:
+        # Left-right mirrors, matching the layouts of _get_obs
+        joints, one = self.joint_mirror, Mirror.identity(1)
+        goal = Mirror.concat(joints, joints, VECTOR, ROTATION_6D)
         goal = goal.repeat(self.cfg.goal_frames)
-        sensors = sym.Mirror.concat(
-            sym.VECTOR,  # projected gravity
-            sym.PSEUDOVECTOR,  # angular velocity
+        sensors = Mirror.concat(
+            VECTOR,  # projected gravity
+            PSEUDOVECTOR,  # angular velocity
             joints,  # joint pos, vel, last action
             joints,
             joints,
         )
-        actor = sym.Mirror.concat(sensors.repeat(self.cfg.history_length), goal)
-        # COM offset, foot friction, encoder bias, action delay
-        sim_params = sym.Mirror.concat(sym.VECTOR, one, joints, one)
-        critic = sym.Mirror.concat(
+        actor = Mirror.concat(sensors.repeat(self.cfg.history_length), goal)
+        critic = Mirror.concat(
             one,  # root height
-            sym.VECTOR,  # projected gravity, linear velocity
-            sym.VECTOR,
-            sym.PSEUDOVECTOR,  # angular velocity
+            VECTOR,  # projected gravity, linear velocity
+            VECTOR,
+            PSEUDOVECTOR,  # angular velocity
             joints,  # joint pos, vel
             joints,
             goal,
-            sim_params,
+            self.sim_params_mirror(),
         )
-        return Observation(actor=actor, critic=critic), joints, sim_params
+        return Observation(actor=actor, critic=critic), joints
+
+    def sim_params_mirror(self) -> Mirror:
+        # COM offset, foot friction, encoder bias, action delay (see _sim_params)
+        one = Mirror.identity(1)
+        return Mirror.concat(VECTOR, one, self.joint_mirror, one)
 
     def model_start(
         self, key: jax.Array, window: ModelState

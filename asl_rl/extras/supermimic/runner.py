@@ -21,6 +21,7 @@ from asl_rl.extras.supermimic.config import SuperMimicConfig
 from asl_rl.extras.supermimic.env import ModelBasedEnvironment
 from asl_rl.extras.supermimic.replay_buffer import ReplayBuffer
 from asl_rl.extras.supermimic.world_model import WorldModel
+from asl_rl.mirror import Mirror
 from asl_rl.model import MLP
 from asl_rl.normalizer import Normalizer
 from asl_rl.runner import EpisodeStats
@@ -111,11 +112,13 @@ class SuperMimicRunner:
         # Each network's (input, output) mirror maps, for symmetric training
         self.mirrors = None
         if cfg.symmetric:
-            obs_mirror, action_mirror, sim_params_mirror = env.mirrors()
+            obs_mirror, action_mirror = env.mirrors()
             self.mirrors = {
                 "actor": (obs_mirror.actor, action_mirror),
-                "critic": (obs_mirror.critic, equivariance.Mirror.identity(1)),
-                "world_model": world_model.mirrors(action_mirror, sim_params_mirror),
+                "critic": (obs_mirror.critic, Mirror.identity(1)),
+                "world_model": world_model.mirrors(
+                    action_mirror, env.sim_params_mirror()
+                ),
             }
 
         actor_key, critic_key, wm_key, self.key = jax.random.split(self.key, 4)
@@ -168,11 +171,10 @@ class SuperMimicRunner:
         }
 
     def _train_state(self, name: str, apply_fn, params, tx) -> TrainState:
-        """A network's TrainState. With symmetric training, its params start tied (see
-        asl_rl/extras/equivariance.py), and its gradients are projected to keep them so"""
+        """A network's TrainState. With symmetric training, its weights are tied to be
+        exactly symmetric (see asl_rl/extras/equivariance.py)"""
         if self.mirrors is not None:
-            params = equivariance.tie_params(params, *self.mirrors[name], init=True)
-            tx = optax.chain(equivariance.tie_gradients(*self.mirrors[name]), tx)
+            params, tx = equivariance.tie(params, tx, *self.mirrors[name])
         return TrainState.create(apply_fn=apply_fn, params=params, tx=tx)
 
     # Vectorized env #

@@ -75,7 +75,7 @@ def load_demos(
         amp_poses = jnp.concatenate([gravity, joint_pos - env.default_pose], axis=1)
 
         # Human walking is not perfectly symmetric, but the policy should be
-        mirrored_poses = jax.vmap(env.mirror_amp_pose)(amp_poses)
+        mirrored_poses = env.amp_pose_mirror(amp_poses)
         for poses in (amp_poses, mirrored_poses):
             demos.append(vmap_features(poses[:-1], poses[1:], env.cfg.ctrl_dt))
     return jnp.concatenate(demos).astype(jnp.float32)

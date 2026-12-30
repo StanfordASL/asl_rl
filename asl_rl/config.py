@@ -46,7 +46,7 @@ class PPOConfig:
     use_clipped_value_loss: bool = True
     """Whether to clip the value function / critic update (mirroring the policy / actor)"""
     symmetry_loss_coef: float = 0.0
-    """Symmetry loss coefficient for the actor. Requires mirror_observation/mirror_action in the env. 0=disabled"""
+    """Symmetry loss coefficient for the actor. Requires the env to define mirrors (see asl_rl/mirror.py). 0=disabled"""
 
     # Policy
     init_std: float = 1.0

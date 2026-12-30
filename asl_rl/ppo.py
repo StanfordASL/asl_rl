@@ -9,6 +9,7 @@ from flax.training.train_state import TrainState
 
 from asl_rl.config import PPOConfig
 from asl_rl.env import DEVICE_AXIS, Observation
+from asl_rl.mirror import Mirror, mirror_tree
 from asl_rl.normalizer import Normalizer
 
 
@@ -52,7 +53,7 @@ class Batch(NamedTuple):
     # From GAE
     norm_advantage: jax.Array  # normalized advantage
     value_target: jax.Array  # value target (returns)
-    # For the symmetry loss: normalize(mirror_observation_fn(obs)). None if disabled
+    # For the symmetry loss: normalize(mirrored obs). None if disabled
     norm_mirror_obs: Observation | None = None
 
 
@@ -137,7 +138,7 @@ def loss_fn(
     apply_fn: Callable,
     batch: Batch,
     cfg: PPOConfig,
-    mirror_action_fn: Callable | None = None,
+    action_mirror: Mirror | None = None,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
     new_mean, new_std, new_value = apply_fn(
         {"params": params}, batch.norm_obs.actor, batch.norm_obs.critic
@@ -189,9 +190,7 @@ def loss_fn(
         )
         # Symmetry loss: the action mean for a mirrored obs should equal the
         # mirrored action mean for the original obs
-        symmetry_loss = jnp.mean(
-            jnp.square(mirror_mean - jax.vmap(mirror_action_fn)(new_mean))
-        )
+        symmetry_loss = jnp.mean(jnp.square(mirror_mean - action_mirror(new_mean)))
         total_loss = total_loss + cfg.symmetry_loss_coef * symmetry_loss
         metrics["loss"] = total_loss
         metrics["symmetry_loss"] = symmetry_loss
@@ -247,7 +246,7 @@ def _sgd_update(
     batch: Batch,
     key: jax.Array,
     cfg: PPOConfig,
-    mirror_action_fn: Callable | None = None,
+    action_mirror: Mirror | None = None,
 ) -> tuple[TrainState, dict[str, jax.Array]]:
     # Flatten (num_steps, num_envs, *) into a single batch axis
     batch_size = batch.value_target.shape[0] * batch.value_target.shape[1]
@@ -269,7 +268,7 @@ def _sgd_update(
                 train_state.apply_fn,
                 minibatch,
                 cfg,
-                mirror_action_fn,
+                action_mirror,
             )
 
             # Average gradients across devices
@@ -301,8 +300,7 @@ def update(
     rollout: Transition,
     key: jax.Array,
     cfg: PPOConfig,
-    mirror_observation_fn: Callable | None = None,
-    mirror_action_fn: Callable | None = None,
+    mirrors: tuple[Observation, Mirror] | None = None,
 ) -> tuple[TrainState, Normalizer, dict[str, jax.Array]]:
     advantages, value_targets = calculate_gae(
         rewards=rollout.reward,
@@ -313,12 +311,12 @@ def update(
         gamma=cfg.gamma,
         lam=cfg.lam,
     )
-    norm_mirror_obs = None
+    norm_mirror_obs, action_mirror = None, None
     if cfg.use_symmetry:
-        assert mirror_observation_fn is not None
-        assert mirror_action_fn is not None
+        assert mirrors is not None
+        obs_mirror, action_mirror = mirrors
         # Mirror in raw obs space (before normalization), over (num_steps, num_envs)
-        mirror_obs = jax.vmap(jax.vmap(mirror_observation_fn))(rollout.obs)
+        mirror_obs = mirror_tree(obs_mirror, rollout.obs)
         norm_mirror_obs = normalizer.normalize(mirror_obs)
     batch = Batch(
         norm_obs=normalizer.normalize(rollout.obs),
@@ -328,7 +326,7 @@ def update(
         norm_mirror_obs=norm_mirror_obs,
     )
     new_train_state, minibatch_metrics = _sgd_update(
-        train_state, batch, key, cfg, mirror_action_fn
+        train_state, batch, key, cfg, action_mirror
     )
 
     metrics = {k: jnp.mean(v) for k, v in minibatch_metrics.items()}

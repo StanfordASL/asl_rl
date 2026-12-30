@@ -15,8 +15,9 @@ from flax import struct
 from mujoco import mjx
 from terrain import BumpyTerrain
 
-from asl_rl import Environment, Observation
+from asl_rl import Environment, Mirror, Observation
 from asl_rl.extras import math_utils as mu
+from asl_rl.mirror import PSEUDOVECTOR, VECTOR, joint_mirror
 
 
 @dataclass(frozen=True)
@@ -233,58 +234,44 @@ class LocomotionEnv(Environment):
         self.foot_site_ids = np.array([model.site(n).id for n in g1.FOOT_SITE_NAMES])
         self.foot_geom_ids = np.array([model.geom(n).id for n in g1.FOOT_GEOM_NAMES])
 
-        # Left-right mirroring: swap each joint with its counterpart, and flip
-        # the sign of roll and yaw joints (pitch joints are unchanged)
-        joints = [model.joint(i).name for i in range(1, model.njnt)]
-        self.joint_names = joints
-        self.mirror_perm = np.array([joints.index(mirror_name(j)) for j in joints])
-        self.mirror_sign = np.array(
-            [-1.0 if "roll" in j or "yaw" in j else 1.0 for j in joints]
-        )
+        self.joint_names = [model.joint(i).name for i in range(1, model.njnt)]
+        # Left-right mirroring swaps each joint with its counterpart, and flips the
+        # sign of roll and yaw joints (from the joint positions and axes)
+        data = mujoco.MjData(model)
+        mujoco.mj_forward(model, data)
+        hinges = np.flatnonzero(model.jnt_type == mujoco.mjtJoint.mjJNT_HINGE)
+        self.joint_mirror = joint_mirror(data.xanchor[hinges], data.xaxis[hinges])
+        # What the AMP discriminator sees of a pose: projected gravity, joint pos
+        self.amp_pose_mirror = Mirror.concat(VECTOR, self.joint_mirror)
 
     @property
     def action_dim(self) -> int:
         return self.nu
 
-    def mirror_action(self, action: jax.Array) -> jax.Array:
-        return action[self.mirror_perm] * self.mirror_sign
-
-    def mirror_observation(self, obs: Observation) -> Observation:
-        # Reflecting across the robot's xz plane negates the y component of
-        # (polar) vectors, and the x and z components of angular velocities
-        polar, axial = jnp.array([1.0, -1.0, 1.0]), jnp.array([-1.0, 1.0, -1.0])
-        joints = self.mirror_action
-
-        def mirror_actor(x):
-            terms = ActorObs.split(x, self.nu)
-            return jnp.concatenate(
-                ActorObs(
-                    base_ang_vel=terms.base_ang_vel * axial,
-                    projected_gravity=terms.projected_gravity * polar,
-                    joint_pos=joints(terms.joint_pos),
-                    joint_vel=joints(terms.joint_vel),
-                    last_action=joints(terms.last_action),
-                    command=terms.command * jnp.array([1.0, -1.0, -1.0]),  # vx, vy, wz
-                )
+    def mirrors(self) -> tuple[Observation, Mirror]:
+        # The Mirror of each term, concatenated in the order of ActorObs / PrivilegedObs
+        joints = self.joint_mirror
+        feet = Mirror([1, 0], np.ones(2))  # (left, right) -> (right, left)
+        actor = Mirror.concat(
+            *ActorObs(
+                base_ang_vel=PSEUDOVECTOR,
+                projected_gravity=VECTOR,
+                joint_pos=joints,
+                joint_vel=joints,
+                last_action=joints,
+                command=Mirror(np.arange(3), [1.0, -1.0, -1.0]),  # vx, vy, wz
             )
-
-        def mirror_privileged(x):
-            terms = PrivilegedObs.split(x, self.nu)
-            return jnp.concatenate(
-                PrivilegedObs(
-                    base_lin_vel=terms.base_lin_vel * polar,
-                    foot_friction=terms.foot_friction,
-                    encoder_bias=joints(terms.encoder_bias),
-                    foot_contact=terms.foot_contact[::-1],
-                    air_time=terms.air_time[::-1],
-                )
-            )
-
-        clean_actor, privileged = jnp.split(obs.critic, [obs.actor.shape[-1]])
-        critic = jnp.concatenate(
-            [mirror_actor(clean_actor), mirror_privileged(privileged)]
         )
-        return Observation(actor=mirror_actor(obs.actor), critic=critic)
+        privileged = Mirror.concat(
+            *PrivilegedObs(
+                base_lin_vel=VECTOR,
+                foot_friction=Mirror.identity(1),
+                encoder_bias=joints,
+                foot_contact=feet,
+                air_time=feet,
+            )
+        )
+        return Observation(actor, Mirror.concat(actor, privileged)), joints
 
     def amp_observation(self, obs: Observation, next_obs: Observation) -> jax.Array:
         # What the AMP discriminator sees of a transition (see also: amp_features).
@@ -295,12 +282,6 @@ class LocomotionEnv(Environment):
             return jnp.concatenate([terms.projected_gravity, terms.joint_pos])
 
         return amp_features(amp_pose(obs), amp_pose(next_obs), self.cfg.ctrl_dt)
-
-    def mirror_amp_pose(self, amp_pose: jax.Array) -> jax.Array:
-        gravity, joint_pos = amp_pose[:3], amp_pose[3:]
-        return jnp.concatenate(
-            [gravity * jnp.array([1.0, -1.0, 1.0]), self.mirror_action(joint_pos)]
-        )
 
     def reset(self, key: jax.Array, ctx=None) -> tuple[Observation, LocomotionState]:
         # Stagger the initial episode phase so that envs don't all time out at once
@@ -600,15 +581,6 @@ def load_model(sim_dt: float, terrain: BumpyTerrain | None = None) -> mujoco.MjM
     model = spec.compile()
     model.opt.timestep = sim_dt
     return model
-
-
-def mirror_name(name: str) -> str:
-    """left_* <-> right_* (other names are unchanged)"""
-    if name.startswith("left_"):
-        return "right_" + name.removeprefix("left_")
-    if name.startswith("right_"):
-        return "left_" + name.removeprefix("right_")
-    return name
 
 
 def amp_features(amp_pose: jax.Array, next_amp_pose: jax.Array, dt: float) -> jax.Array:

@@ -11,7 +11,7 @@ On top of the tracking example, this example adds:
   - Foot friction from 0.3 to 1.2, and each env keeps its domain randomization across episodes, as SuperMimic's (mjlab) startup events
 - **Model-based training**: the env implements the extra methods needed by `asl_rl/extras/supermimic`
 - **Pelvis anchor**: the reference is anchored to the pelvis rather than the torso (as in SuperMimic and XMimic). The pelvis is the root of the world model's state, and where the IMU is, so the anchor's reward and termination terms don't depend on the waist joints. In a short test, this gave slightly lower tracking errors (about 0.25 cm) and fewer failed clips early on
-- **Left-right symmetry**: the env also gives the mirror maps of its observations, actions and sim parameters, so the actor, critic and world model can be kept exactly symmetric (see below)
+- **Left-right symmetry**: the env also gives the Mirrors (see [`asl_rl/mirror.py`](../../asl_rl/mirror.py)) of its observations, actions and sim parameters, so the actor, critic and world model can be kept exactly symmetric (see below)
 
 ## SuperMimic
 

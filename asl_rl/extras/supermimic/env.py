@@ -5,7 +5,7 @@ from typing import Any, NamedTuple
 import jax
 
 from asl_rl.env import Environment, Observation, State
-from asl_rl.extras.equivariance import Mirror
+from asl_rl.mirror import Mirror
 
 
 class ModelState(NamedTuple):
@@ -61,7 +61,7 @@ class ModelBasedEnvironment(Environment):
         # smooth version of env.step's termination)
         raise NotImplementedError
 
-    def mirrors(self) -> tuple[Observation, Mirror, Mirror]:
-        # Only for symmetric training: the left-right mirror maps of the observations
-        # (an Observation of Mirrors), actions, and sim_params
+    def sim_params_mirror(self) -> Mirror:
+        # Only for symmetric training (with Environment.mirrors): the left-right
+        # Mirror of the sim_params
         raise NotImplementedError

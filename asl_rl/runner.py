@@ -20,7 +20,7 @@ from asl_rl.env import (
     Environment,
     Observation,
     State,
-    check_mirror,
+    check_mirrors,
     step_with_autoreset,
 )
 from asl_rl.learned_reward import LearnedReward
@@ -139,9 +139,11 @@ class OnPolicyRunner:
         )
         _check_actor_critic_shapes(actor, critic, obs_template, env.action_dim)
 
+        # The (observation, action) Mirrors, for the symmetry loss
+        self.mirrors = None
         if self.cfg.use_symmetry:
-            self.key, mirror_key = jax.random.split(self.key)
-            check_mirror(env, mirror_key)
+            check_mirrors(env)
+            self.mirrors = env.mirrors()
 
         self.key, init_key = jax.random.split(self.key)
         variables = network.init(init_key, obs_template.actor, obs_template.critic)
@@ -233,8 +235,7 @@ class OnPolicyRunner:
             ppo_rollout,
             update_key,
             self.cfg,
-            mirror_observation_fn=self.env.mirror_observation,
-            mirror_action_fn=self.env.mirror_action,
+            mirrors=self.mirrors,
         )
         all_metrics = _compute_metrics(
             rollout, cumulative_stats, update_metrics | reward_metrics

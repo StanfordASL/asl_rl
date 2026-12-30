@@ -15,6 +15,7 @@ from asl_rl.extras.supermimic.config import SuperMimicConfig
 from asl_rl.extras.supermimic.env import ModelBasedEnvironment, ModelState
 from asl_rl.extras.supermimic.replay_buffer import ReplayBuffer
 from asl_rl.extras.supermimic.world_model import WorldModel
+from asl_rl.mirror import Mirror
 from asl_rl.normalizer import Normalizer
 
 
@@ -73,7 +74,7 @@ def update_world_model(
     key: jax.Array,
     world_model: WorldModel,
     cfg: SuperMimicConfig,
-    mirrors: tuple[equivariance.Mirror, equivariance.Mirror] | None = None,
+    mirrors: tuple[Mirror, Mirror] | None = None,
 ) -> tuple[TrainingState, dict[str, jax.Array]]:
     """cfg.wm_num_updates steps of open-loop prediction over replay buffer windows.
     `mirrors`: the network's, to keep its normalizer symmetric"""

@@ -5,6 +5,8 @@ from typing import Any, NamedTuple
 import jax
 import jax.numpy as jnp
 
+from asl_rl.mirror import Mirror
+
 State = Any  # Pytree, defined on a per-env basis
 
 # Named axes
@@ -106,33 +108,17 @@ class Environment:
         del state  # Default implementation just reverts to standard reset()
         return self.reset(key, ctx)
 
-    def mirror_observation(self, obs: Observation) -> Observation:
-        """Reflect an observation across the env's symmetry plane
+    def mirrors(self) -> tuple[Observation, Mirror]:
+        """The env's left-right symmetry: how its observations and actions mirror
         [advanced feature]
 
-        Note that this only applies if symmetry is enabled in the PPO config.
-        See also: mirror_action
-
-        Args:
-            obs (Observation): The observation to mirror
+        Note that this only applies if symmetry is enabled in the PPO config (or for
+        exactly symmetric networks, see asl_rl/extras/equivariance.py). See also:
+        asl_rl/mirror.py
 
         Returns:
-            Observation: Mirrored observation
-        """
-        raise NotImplementedError
-
-    def mirror_action(self, action: jax.Array) -> jax.Array:
-        """Reflect an action across the env's symmetry plane
-        [advanced feature]
-
-        Note that this only applies if symmetry is enabled in the PPO config.
-        See also: mirror_observation
-
-        Args:
-            action (jax.Array): The action to mirror
-
-        Returns:
-            jax.Array: Mirrored action
+            obs_mirror (Observation): A Mirror of each observation array
+            action_mirror (Mirror): The Mirror of the action
         """
         raise NotImplementedError
 
@@ -187,32 +173,20 @@ def step_with_autoreset(
     return next_obs, next_state, reward, terminated, truncated, info, step_obs
 
 
-def check_mirror(env: Environment, key: jax.Array) -> None:
-    # Checks that the mirror_observation and mirror_action preserves shape
-    # and that they are involutions (mirroring twice = identity)
-    reset_key, obs_key, action_key = jax.random.split(key, 3)
-    obs_shapes, _ = jax.eval_shape(env.reset, reset_key, env.context())
-    leaves, treedef = jax.tree.flatten(obs_shapes)
-    keys = jax.random.split(obs_key, len(leaves))
-    obs = jax.tree.unflatten(
-        treedef, [jax.random.normal(k, x.shape, x.dtype) for k, x in zip(keys, leaves)]
-    )
-    action = jax.random.normal(action_key, (env.action_dim,))
-
-    for name, fn, x in [
-        ("mirror_observation", env.mirror_observation, obs),
-        ("mirror_action", env.mirror_action, action),
-    ]:
-        try:
-            mirrored = fn(x)
-        except NotImplementedError as e:
-            raise NotImplementedError(
-                f"Symmetry requires the env to implement {name}"
-            ) from e
-        if jax.tree.map(jnp.shape, mirrored) != jax.tree.map(jnp.shape, x):
-            raise ValueError(f"{name} changed the shape/structure of its input")
-        twice = jax.tree.leaves(fn(mirrored))
-        if not all(
-            jnp.allclose(a, b, atol=1e-5) for a, b in zip(twice, jax.tree.leaves(x))
-        ):
-            raise ValueError(f"{name} is not an involution (mirroring twice != input)")
+def check_mirrors(env: Environment) -> None:
+    # Checks that the env's Mirrors match its observation and action sizes (each
+    # Mirror checks itself that it is an involution)
+    try:
+        obs_mirror, action_mirror = env.mirrors()
+    except NotImplementedError as e:
+        raise NotImplementedError(
+            "Symmetry requires the env to implement mirrors"
+        ) from e
+    obs_shapes, _ = jax.eval_shape(env.reset, jax.random.PRNGKey(0), env.context())
+    sizes = jax.tree.map(lambda x: x.shape[-1], obs_shapes)
+    if jax.tree.map(len, obs_mirror) != sizes:
+        raise ValueError(
+            f"Observation mirror sizes {jax.tree.map(len, obs_mirror)} != {sizes}"
+        )
+    if len(action_mirror) != env.action_dim:
+        raise ValueError("The action mirror size does not match action_dim")
