@@ -228,17 +228,6 @@ class TrackingEnv(ModelBasedEnvironment):
         self.leg_geom_ids = np.array(
             [[model.geom(n).id for n in side] for side in g1.LEG_GEOM_NAMES]
         )
-        if cfg.w_leg_clearance:
-            root = jnp.array([0, 0, 0, 1, 0, 0, 0.0])
-            self.ref_leg_gap = jax.lax.map(
-                lambda joint_pos: self._leg_gap(
-                    self._kinematics(
-                        jnp.concatenate([root, joint_pos]), jnp.zeros(model.nv)
-                    )
-                ),
-                self.motion.joint_pos,
-                batch_size=4096,
-            )
         self.sampler = AdaptiveSampler(
             num_frames=self.motion.num_frames,
             num_bins=self.motion.num_frames // round(1 / cfg.ctrl_dt) + 1,
@@ -359,7 +348,7 @@ class TrackingEnv(ModelBasedEnvironment):
             ref_motion, robot_motion, reanchored_motion, action, state.last_act
         )
         if self.cfg.w_leg_clearance:
-            terms["leg_clearance"] = self._leg_clearance(data, frame)
+            terms["leg_clearance"] = self._leg_clearance(data, ref_motion)
         reward = jnp.nan_to_num(sum(terms.values()) * self.cfg.ctrl_dt)
         reward = jnp.clip(reward, -self.cfg.reward_clip, self.cfg.reward_clip)
         truncated = (next_state.step >= self.cfg.episode_length) | (
@@ -485,7 +474,7 @@ class TrackingEnv(ModelBasedEnvironment):
             ref_motion, robot_motion, reanchored_motion, action, task.last_act
         )
         if cfg.w_leg_clearance:
-            terms["leg_clearance"] = self._leg_clearance(data, frame)
+            terms["leg_clearance"] = self._leg_clearance(data, ref_motion)
         reward = jnp.clip(
             sum(terms.values()) * cfg.ctrl_dt, -cfg.reward_clip, cfg.reward_clip
         )
@@ -639,12 +628,18 @@ class TrackingEnv(ModelBasedEnvironment):
             "joint_limit": cfg.w_joint_limit * joint_limit,
         }
 
-    def _leg_clearance(self, data: mjx.Data, frame: jax.Array) -> jax.Array:
+    def _leg_clearance(self, data: mjx.Data, ref_motion: Motion) -> jax.Array:
         """The weighted leg clearance cost. Only what is closer than the reference
         counts, so that motions with crossed legs aren't charged for the reference's
         own pose"""
         cfg = self.cfg
-        margin = jnp.clip(self.ref_leg_gap[frame], 0.0, cfg.leg_clearance_margin)
+        ref_qpos = jnp.concatenate(
+            [jnp.array([0, 0, 0, 1, 0, 0, 0.0]), ref_motion.joint_pos]
+        )
+        ref_data = mjx.kinematics(
+            self.mjx_model_jax, self.data_template_jax.replace(qpos=ref_qpos)
+        )
+        margin = jnp.clip(self._leg_gap(ref_data), 0.0, cfg.leg_clearance_margin)
         cost = (
             jnp.clip(margin - self._leg_gap(data), min=0.0) / cfg.leg_clearance_margin
         )
