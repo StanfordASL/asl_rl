@@ -84,24 +84,30 @@ class Environment:
         return None
 
     def update_shared(
-        self, shared: Any, state: State, terminated: jax.Array, truncated: jax.Array
+        self,
+        shared: Any,
+        batch_state: State,
+        batch_terminated: jax.Array,
+        batch_truncated: jax.Array,
     ) -> Any:
         """Update the shared state after a step of all envs [advanced feature]
 
-        Called once per step, before the envs that are done reset (so that they reset
-        from the updated shared state). With several devices, each device must
-        compute the same result (e.g. by a psum over DEVICE_AXIS)
+        Unlike the other methods, this takes a batch: one entry per env on this device
+        (the leading axis). It is called once per step, before the envs that are done
+        reset (so that they reset from the updated shared state). With several
+        devices, each device must compute the same result (e.g. by a psum over
+        DEVICE_AXIS)
 
         Args:
-            shared (Any): The shared state
-            state (State): Each env's state after the step, before any reset (batched)
-            terminated (jax.Array): Each env's termination (batched)
-            truncated (jax.Array): Each env's truncation (batched)
+            shared (Any): The shared state (unbatched)
+            batch_state (State): Each env's state after the step, before any reset
+            batch_terminated (jax.Array): Each env's termination
+            batch_truncated (jax.Array): Each env's truncation
 
         Returns:
             Any: The next shared state
         """
-        del state, terminated, truncated  # Default: no shared state to update
+        del batch_state, batch_terminated, batch_truncated  # Default: nothing to update
         return shared
 
     def reset_from(

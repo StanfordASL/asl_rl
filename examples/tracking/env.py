@@ -13,7 +13,7 @@ import numpy as np
 from flax import struct
 from mujoco import mjx
 
-from asl_rl import DEVICE_AXIS, Environment, Observation
+from asl_rl import Environment, Observation
 from asl_rl.extras import math_utils as mu
 from asl_rl.extras.adaptive_sampling import AdaptiveSampler
 from asl_rl.extras.motion import Motion, reanchor
@@ -151,7 +151,6 @@ class TrackingEnv(Environment):
             kernel_decay=cfg.adaptive_kernel_decay,
             uniform_ratio=cfg.adaptive_uniform_ratio,
             ema_alpha=cfg.adaptive_ema_alpha,
-            pool_axis=DEVICE_AXIS,
         )
 
     @property
@@ -165,8 +164,10 @@ class TrackingEnv(Environment):
         # The start-frame sampler's failure statistics, pooled across all envs
         return self.sampler.init()
 
-    def update_shared(self, shared, state, terminated, truncated) -> jax.Array:
-        return self.sampler.update(shared, self._frame(state), terminated)
+    def update_shared(
+        self, shared, batch_state, batch_terminated, batch_truncated
+    ) -> jax.Array:
+        return self.sampler.update(shared, self._frame(batch_state), batch_terminated)
 
     def reset(self, key: jax.Array, shared) -> tuple[Observation, TrackingState]:
         cfg = self.cfg
