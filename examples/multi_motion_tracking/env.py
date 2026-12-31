@@ -245,21 +245,17 @@ class TrackingEnv(ModelBasedEnvironment):
         return self.sampler.update(shared, self._frame(batch_state), batch_terminated)
 
     def reset(self, key: jax.Array, shared) -> tuple[Observation, TrackingState]:
-        dr_key, key = jax.random.split(key)
-        return self._reset(key, shared, sample_dr(dr_key, self.cfg, self.nu))
-
-    def reset_from(self, key: jax.Array, state: TrackingState, shared):
-        # Each env keeps its domain randomization, as mjlab's startup events
-        return self._reset(key, shared, state.dr_params)
-
-    def _reset(self, key: jax.Array, failure_ema: jax.Array, dr_params: DRParams):
         cfg = self.cfg
-        frame_key, rsi_key, push_key, sensor_key = jax.random.split(key, 4)
+        dr_key, frame_key, rsi_key, push_key, sensor_key = jax.random.split(key, 5)
+
+        # NOTE: SuperMimic keeps each env's domain randomization for its lifetime
+        # (mjlab's startup events). Resampling it every episode did as well
+        dr_params = sample_dr(dr_key, cfg, self.nu)
 
         model = randomize_model(
             self.mjx_model, dr_params, self.torso_id, self.foot_geom_ids
         )
-        frame = self.sampler.sample(failure_ema, frame_key)
+        frame = self.sampler.sample(shared, frame_key)
         qpos, qvel = reference_state(
             self.motion[frame], cfg, self.soft_lowers, self.soft_uppers, rsi_key
         )
