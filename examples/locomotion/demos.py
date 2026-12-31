@@ -1,10 +1,5 @@
-"""Locomotion demos for the AMP style reward, from retargeted BONES-SEED motions
-
-Motions are stored in the frax.ik .npz format, with:
-- q: (T, 7 + nj) floating-base qpos, with quaternion in wxyz order
-- fps: the frame rate of q
-- joint_names: (nj,) the joint order of q[:, 7:]
-"""
+"""Locomotion demos for the AMP style reward, from retargeted BONES-SEED motions in
+the frax.ik .npz format (see asl_rl/extras/motion.py)"""
 
 import csv
 import re
@@ -15,7 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 from env import LocomotionEnv, amp_features, projected_gravity
 
-from asl_rl.extras import math_utils as mu
+from asl_rl.extras import motion
 
 # Content name pattern -> number of clips (about 45 min in all), chosen to cover the
 # commands: standing, turning in place, walking in all directions with starts and
@@ -58,30 +53,14 @@ def load_demos(
     motion_dir: str | Path, metadata: str | Path, env: LocomotionEnv
 ) -> jax.Array:
     """AMP features for every transition in the clips"""
-    # TODO: consider adding a load_qpos function to motion.py and reusing it here
+    # Match the policy's transitions, which are one control step apart
+    assert env.cfg.ctrl_dt == 1.0 / motion.FPS
     vmap_features = jax.vmap(amp_features, in_axes=(0, 0, None))
     demos = []
     for name in select_clips(metadata):
-        with np.load(Path(motion_dir) / f"{name}.npz") as f:
-            q, fps = f["q"], float(f["fps"])
-            joint_names = [str(n) for n in f["joint_names"]]
-
-        # Match the policy's transitions, which are one control step apart
-        q = resample(q, fps, env.cfg.ctrl_dt)
-
-        # AMP pose of each frame, with the joints in the env's order
-        gravity = projected_gravity(mu.normalize(q[:, 3:7]))
-        joint_pos = q[:, [7 + joint_names.index(n) for n in env.joint_names]]
-        amp_poses = jnp.concatenate([gravity, joint_pos - env.default_pose], axis=1)
-
+        q = motion.load_qpos(Path(motion_dir) / f"{name}.npz", env.joint_names)
+        # AMP pose (projected gravity, joint pos) of each frame
+        gravity = projected_gravity(jnp.asarray(q[:, 3:7]))
+        amp_poses = jnp.concatenate([gravity, q[:, 7:] - env.default_pose], axis=1)
         demos.append(vmap_features(amp_poses[:-1], amp_poses[1:], env.cfg.ctrl_dt))
     return jnp.concatenate(demos).astype(jnp.float32)
-
-
-def resample(x: np.ndarray, fps: float, dt: float) -> np.ndarray:
-    """Linear interpolation of frames x, recorded at fps, to a period of dt"""
-    duration = (len(x) - 1) / fps
-    frame = np.arange(0.0, duration, dt) * fps  # Fractional frame index
-    prev_frame = np.minimum(frame.astype(int), len(x) - 2)
-    weight = (frame - prev_frame)[:, None]
-    return (1 - weight) * x[prev_frame] + weight * x[prev_frame + 1]

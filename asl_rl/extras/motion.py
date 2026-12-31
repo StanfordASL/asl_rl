@@ -49,13 +49,9 @@ class Motion:
         cls, motion_file: str | Path, model: mujoco.MjModel, body_ids: Sequence[int]
     ) -> "Motion":
         """Load a frax.ik motion, keeping the bodies with these MuJoCo body ids"""
-        with np.load(motion_file) as f:
-            q = np.asarray(f["q"], dtype=np.float64)
-            fps = float(f["fps"])
-            names = [str(n) for n in f["joint_names"]]
-        joints = [model.joint(i).name for i in range(1, model.njnt)]
-        q = np.concatenate([q[:, :7], q[:, [7 + names.index(n) for n in joints]]], 1)
-        arrays = reference_terms(model, resample(q, fps), np.asarray(body_ids))
+        joint_names = [model.joint(i).name for i in range(1, model.njnt)]
+        q = load_qpos(motion_file, joint_names)
+        arrays = reference_terms(model, q, np.asarray(body_ids))
         return cls(**{k: jnp.asarray(v, dtype=jnp.float32) for k, v in arrays.items()})
 
     @classmethod
@@ -85,6 +81,16 @@ class Motion:
 
     def _assert_is_trajectory(self):
         assert self.joint_pos.ndim == 2, "Expected the trajectory to have a time axis"
+
+
+def load_qpos(motion_file: str | Path, joint_names: Sequence[str]) -> np.ndarray:
+    """A frax.ik motion's qpos, with the joints in this order, resampled to FPS"""
+    with np.load(motion_file) as f:
+        q = np.asarray(f["q"], dtype=np.float64)
+        fps = float(f["fps"])
+        names = [str(n) for n in f["joint_names"]]
+    q = np.concatenate([q[:, :7], q[:, [7 + names.index(n) for n in joint_names]]], 1)
+    return resample(q, fps)
 
 
 def reference_terms(
