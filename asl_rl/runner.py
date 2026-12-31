@@ -189,7 +189,7 @@ class OnPolicyRunner:
         # Collect rollout trajectory
         (next_env_state, next_obs, next_episode_stats), rollout, cumulative_stats = (
             _collect_rollout(
-                functools.partial(vmap_step, self.env),
+                self.env,
                 runner_state.train_state,
                 runner_state.normalizer,
                 runner_state.env_state,
@@ -446,7 +446,7 @@ def vmap_step(
 
 
 def _collect_rollout(
-    step_fn: Any,  # vectorized, auto-resetting env step
+    env: Environment,
     train_state: TrainState,
     normalizer: Normalizer,
     env_state: State,
@@ -468,7 +468,7 @@ def _collect_rollout(
         # Environment step
         keys_step = jax.random.split(env_key, num_envs)
         next_obs, next_env_state, reward, terminated, truncated, info, pre_reset_obs = (
-            step_fn(keys_step, env_state, policy_output.action, ctx)
+            vmap_step(env, keys_step, env_state, policy_output.action, ctx)
         )
         # V(s_{t+1}) of the pre-reset obs, for bootstrapping the GAE
         next_value = train_state.apply_fn(
