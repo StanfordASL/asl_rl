@@ -64,10 +64,12 @@ class AdaptiveSampler:
     def sample(self, failure_ema: jax.Array, key: jax.Array) -> jax.Array:
         """Sample an episode start frame index"""
         bin_key, offset_key = jax.random.split(key)
-        # Draw bins from probabilities (based on relative difficulty of each bin)
-        bin_idx = jax.random.categorical(
-            bin_key, jnp.log(self.probabilities(failure_ema))
-        )
+        # Draw a bin from the probabilities (based on relative difficulty of each
+        # bin), by inverting their CDF: for a batch of envs, the CDF (over all bins)
+        # is computed once, rather than drawing a value for every bin of every env
+        cdf = jnp.cumsum(self.probabilities(failure_ema))
+        u = jax.random.uniform(bin_key) * cdf[-1]
+        bin_idx = jnp.minimum(jnp.searchsorted(cdf, u, side="right"), self.num_bins - 1)
         # Draw frame uniformly from that bin
         offset = jax.random.uniform(offset_key)
         frame = (bin_idx + offset) / self.num_bins * (self.num_frames - 1)
