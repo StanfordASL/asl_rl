@@ -39,19 +39,8 @@ class ImaginedRollout(NamedTuple):
 def muon(
     learning_rate: optax.ScalarOrSchedule, max_grad_norm: float, b2: float = 0.999
 ) -> optax.GradientTransformation:
-    """Muon on the weight matrices, Adam on the biases and LayerNorm parameters"""
-
-    def dims(params):
-        return {
-            name: jax.tree.map(lambda _: None, layer)
-            | (
-                {"kernel": optax.contrib.MuonDimensionNumbers()}
-                if "kernel" in layer
-                else {}
-            )
-            for name, layer in params.items()
-        }
-
+    """Muon on the weight matrices (the 2D parameters), Adam (with this b2) on the
+    biases and LayerNorm parameters"""
     return optax.chain(
         optax.clip_by_global_norm(max_grad_norm),
         optax.contrib.muon(
@@ -59,7 +48,6 @@ def muon(
             adam_b2=b2,
             # Muon's updates scaled to Adam's typical RMS, so the learning rates match
             consistent_rms=0.2,
-            muon_weight_dimension_numbers=dims,
         ),
     )
 
