@@ -65,6 +65,11 @@ class TrackingConfig:
     std_body_lin_vel: float = 1.0
     std_body_ang_vel: float = 3.14
     soft_joint_pos_limit_factor: float = 0.9
+    # Leg clearance cost (MimicNow's, in QMimic's form), for legs closer than the
+    # margin, or than the reference's legs if those are closer. Differentiable in the
+    # joint positions, for the world model's imagined rewards
+    w_leg_clearance: float = -2.5  # 0 turns it off
+    leg_clearance_margin: float = 0.05
 
     # Tracking terminations
     anchor_pos_threshold: float = 0.25  # z only
@@ -220,6 +225,19 @@ class TrackingEnv(ModelBasedEnvironment):
         self.motion, self.clip_end = Motion.load_clips(
             cfg.motion_files, model, self.body_ids
         )
+        self.leg_geom_ids = np.array(
+            [[model.geom(n).id for n in side] for side in g1.LEG_GEOM_NAMES]
+        )
+        self.ref_leg_gap = jax.lax.map(
+            lambda joint_pos: self._leg_gap(
+                self._kinematics(
+                    jnp.concatenate([jnp.array([0, 0, 0, 1, 0, 0, 0.0]), joint_pos]),
+                    jnp.zeros(model.nv),
+                )
+            ),
+            self.motion.joint_pos,
+            batch_size=4096,
+        )
         self.sampler = AdaptiveSampler(
             num_frames=self.motion.num_frames,
             num_bins=self.motion.num_frames // round(1 / cfg.ctrl_dt) + 1,
@@ -336,8 +354,15 @@ class TrackingEnv(ModelBasedEnvironment):
         reasons = {k: jnp.any(v > 1.0) for k, v in errors.items()}
         reasons["nan"] = jnp.isnan(data.qpos).any() | jnp.isnan(data.qvel).any()
         terminated = jnp.any(jnp.stack(list(reasons.values())))
+        leg_gap = self._leg_gap(data)
         terms = self._reward_terms(
-            ref_motion, robot_motion, reanchored_motion, action, state.last_act
+            ref_motion,
+            robot_motion,
+            reanchored_motion,
+            action,
+            state.last_act,
+            leg_gap,
+            self.ref_leg_gap[frame],
         )
         reward = jnp.nan_to_num(sum(terms.values()) * self.cfg.ctrl_dt)
         reward = jnp.clip(reward, -self.cfg.reward_clip, self.cfg.reward_clip)
@@ -358,6 +383,7 @@ class TrackingEnv(ModelBasedEnvironment):
                 ref_motion, robot_motion, reanchored_motion
             ).items()
         }
+        info["tracking/leg_gap"] = leg_gap
         info |= {
             f"sampler/{k}": v
             for k, v in self.sampler.metrics(next_state.sampler_failure_ema).items()
@@ -461,7 +487,13 @@ class TrackingEnv(ModelBasedEnvironment):
         robot_motion = self._data_to_robot_motion(data)
         reanchored_motion = reanchor(ref_motion, robot_motion)
         terms = self._reward_terms(
-            ref_motion, robot_motion, reanchored_motion, action, task.last_act
+            ref_motion,
+            robot_motion,
+            reanchored_motion,
+            action,
+            task.last_act,
+            self._leg_gap(data),
+            self.ref_leg_gap[frame],
         )
         reward = jnp.clip(
             sum(terms.values()) * cfg.ctrl_dt, -cfg.reward_clip, cfg.reward_clip
@@ -572,12 +604,18 @@ class TrackingEnv(ModelBasedEnvironment):
         reanchored_motion: Motion,
         action: jax.Array,
         prev_action: jax.Array,
+        leg_gap: jax.Array,
+        ref_leg_gap: jax.Array,
     ) -> dict[str, jax.Array]:
         cfg, anchor = self.cfg, g1.ANCHOR_IDX
         joint_limit = jnp.sum(
             jnp.clip(self.soft_lowers - robot_motion.joint_pos, min=0.0)
             + jnp.clip(robot_motion.joint_pos - self.soft_uppers, min=0.0)
         )
+        # Only what is closer than the reference counts, so that motions with crossed
+        # legs aren't charged for the reference's own pose
+        margin = jnp.clip(ref_leg_gap, 0.0, cfg.leg_clearance_margin)
+        leg_clearance = jnp.clip(margin - leg_gap, min=0.0) / cfg.leg_clearance_margin
         return {
             "root_pos": exp_reward(
                 sq_dist(ref_motion.body_pos_w[anchor], robot_motion.body_pos_w[anchor]),
@@ -614,7 +652,22 @@ class TrackingEnv(ModelBasedEnvironment):
             ),
             "action_rate": cfg.w_action_rate * sq_dist(action, prev_action),
             "joint_limit": cfg.w_joint_limit * joint_limit,
+            "leg_clearance": cfg.w_leg_clearance * leg_clearance,
         }
+
+    def _leg_gap(self, data: mjx.Data) -> jax.Array:
+        """Smallest distance between the surfaces of a left and a right leg capsule
+        (m), negative if they overlap"""
+        left, right = self.leg_geom_ids
+        radius, half_length = self.mjx_model_jax.geom_size[:, :2].T
+        # A capsule's segment runs half_length along its z axis, either way
+        center = data.geom_xpos
+        half_axis = data.geom_xmat[:, :, 2] * half_length[:, None]
+        # Every left capsule against every right one
+        distance = segment_distance(
+            center[left, None], half_axis[left, None], center[right], half_axis[right]
+        )
+        return jnp.min(distance - radius[left, None] - radius[right])
 
     def _failure_errors(
         self,
@@ -831,6 +884,22 @@ def soft_joint_limits(m: mujoco.MjModel, factor: float) -> tuple[jax.Array, jax.
     lowers, uppers = m.jnt_range[1:].T
     center, half = (lowers + uppers) / 2, (uppers - lowers) / 2
     return jnp.array(center - half * factor), jnp.array(center + half * factor)
+
+
+def segment_distance(p, d, q, e) -> jax.Array:
+    """Distance between the segments p + s d and q + t e, s and t in [-1, 1]: the
+    closest points of the lines, clamped to the segments (Ericson, Real-Time Collision
+    Detection, 5.1.9)"""
+    r = p - q
+    a, b, c = jnp.sum(d * d, -1), jnp.sum(d * e, -1), jnp.sum(e * e, -1)
+    f, g = jnp.sum(d * r, -1), jnp.sum(e * r, -1)
+    denom = a * c - b * b
+    parallel = denom < 1e-9 * a * c  # then any s will do
+    s = jnp.where(parallel, 0.0, (b * g - c * f) / jnp.where(parallel, 1.0, denom))
+    t = jnp.clip((b * jnp.clip(s, -1, 1) + g) / c, -1, 1)
+    s = jnp.clip((b * t - f) / a, -1, 1)
+    closest = r + s[..., None] * d - t[..., None] * e
+    return jnp.sqrt(jnp.sum(closest * closest, -1) + 1e-12)
 
 
 def sq_dist(a: jax.Array, b: jax.Array) -> jax.Array:

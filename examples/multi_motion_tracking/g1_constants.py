@@ -30,6 +30,15 @@ FOOT_GEOM_NAMES = tuple(
     f"{side}_foot{i}_collision" for side in ("left", "right") for i in range(1, 8)
 )
 
+# Leg collision capsules (left, right), for the leg clearance cost
+LEG_GEOM_NAMES = tuple(
+    tuple(
+        f"{side}_{part}_collision" for part in ("hip", "thigh", "shin", "linkage_brace")
+    )
+    + tuple(f"{side}_foot{i}_collision" for i in range(1, 8))
+    for side in ("left", "right")
+)
+
 # Body the reference motion is anchored to, and the body whose COM is randomized.
 # Unlike BeyondMimic (the torso), we anchor to the pelvis, as SuperMimic and XMimic do:
 # it's the root of the world model's state (and where the IMU is), so the anchor terms
