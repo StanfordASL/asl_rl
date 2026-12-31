@@ -521,6 +521,9 @@ class TrackingEnv(ModelBasedEnvironment):
         joint_pos, joint_vel = data.qpos[7:], data.qvel[6:]
 
         # Sensor-only actor: its last sensor readings, and the goal
+        # TODO: the goal's anchor orientation is relative to the true (noise-free)
+        # pelvis orientation, yaw included, as in SuperMimic. On hardware, this comes
+        # from a (drifting) state estimate; consider noise, or a yaw-free version
         actor = actor_observation(
             self.motion, self.clip_end, frame, cfg, anchor_quat, sensors
         )
