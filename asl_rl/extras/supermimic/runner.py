@@ -135,11 +135,7 @@ class SuperMimicRunner:
             "actor",
             actor.apply,
             actor.init(actor_key, obs.actor)["params"],
-            # Skip any update with a non-finite gradient (a rare exploding rollout)
-            optax.apply_if_finite(
-                algorithm.muon(policy_lr, cfg.max_grad_norm, b2=0.95),
-                max_consecutive_errors=100,
-            ),
+            skip_nonfinite(algorithm.muon(policy_lr, cfg.max_grad_norm, b2=0.95)),
         )
         self.training = TrainingState(
             actor=actor_state,
@@ -148,7 +144,9 @@ class SuperMimicRunner:
                 "critic",
                 critic.apply,
                 critic.init(critic_key, obs.critic)["params"],
-                algorithm.muon(cfg.critic_learning_rate, cfg.max_grad_norm),
+                skip_nonfinite(
+                    algorithm.muon(cfg.critic_learning_rate, cfg.max_grad_norm)
+                ),
             ),
             world_model=self._train_state(
                 "world_model",
@@ -407,3 +405,10 @@ def _metrics(rollout, update_metrics: dict[str, jax.Array]) -> dict[str, jax.Arr
     metrics["mean_episode_length"] = metrics.pop("episode_length_sum") / num_episodes
     metrics["num_completed_episodes"] *= jax.lax.axis_size(DEVICE_AXIS)
     return metrics
+
+
+def skip_nonfinite(tx: optax.GradientTransformation) -> optax.GradientTransformation:
+    """Skip any update with a non-finite gradient, from a rare exploding imagined
+    rollout (which the actor and critic both train on). After 100 in a row, training
+    has diverged, and the updates are applied, so that the NaNs show up"""
+    return optax.apply_if_finite(tx, max_consecutive_errors=100)
