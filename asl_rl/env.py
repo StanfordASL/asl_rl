@@ -3,7 +3,6 @@
 from typing import Any, NamedTuple
 
 import jax
-import jax.numpy as jnp
 
 from asl_rl.symmetry import Mirror
 
@@ -134,42 +133,6 @@ class Environment:
 
 
 # Helpers #
-
-
-def _has_where(x: Any) -> bool:
-    # Pytree nodes that know how to merge themselves, e.g. mjx.Data.where
-    return hasattr(x, "where")
-
-
-def step_with_autoreset(
-    env: Environment, key: jax.Array, state: State, action: jax.Array, ctx=None
-) -> tuple[
-    Observation, State, jax.Array, jax.Array, jax.Array, dict[str, Any], Observation
-]:
-    # Starts a new episode (via reset_from) whenever one ends. The returned obs is
-    # then the first obs of the next episode, so the pre-reset obs is also returned
-    # (last), for bootstrapping the value of truncated episodes
-    reset_key, step_key = jax.random.split(key)
-    step_obs, step_state, reward, terminated, truncated, info = env.step(
-        step_key, state, action, ctx
-    )
-
-    # Reset whenever the episode ends, for either reason
-    done = jnp.logical_or(terminated, truncated)
-
-    # Note: use reset_from to carry cross-episode stats, if needed
-    reset_obs, reset_state = env.reset_from(reset_key, step_state, ctx)
-
-    def where_done(reset_v, step_v):
-        if _has_where(step_v):
-            return step_v.where(done, reset_v)
-        return jnp.where(done, reset_v, step_v)
-
-    # Select reset state/obs if done is True
-    next_obs = jax.tree.map(where_done, reset_obs, step_obs, is_leaf=_has_where)
-    next_state = jax.tree.map(where_done, reset_state, step_state, is_leaf=_has_where)
-
-    return next_obs, next_state, reward, terminated, truncated, info, step_obs
 
 
 def check_mirrors(env: Environment) -> None:

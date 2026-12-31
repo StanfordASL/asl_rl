@@ -22,7 +22,6 @@ from asl_rl.env import (
     Observation,
     State,
     check_mirrors,
-    step_with_autoreset,
 )
 from asl_rl.learned_reward import LearnedReward
 from asl_rl.model import MLP, ActorCritic
@@ -428,11 +427,30 @@ def vmap_step(
 ) -> tuple[
     Observation, State, jax.Array, jax.Array, jax.Array, dict[str, Any], Observation
 ]:
-    """Step a batch of envs, resetting those that are done (see step_with_autoreset),
-    with float32 observations and rewards"""
+    """Step a batch of envs, with float32 observations and rewards. Each env starts a
+    new episode (via reset_from) whenever one ends, so the returned obs is then the
+    first of the next episode; the pre-reset obs is also returned (last), for
+    bootstrapping the value of truncated episodes"""
 
     def step(key, state, action, ctx):
-        return step_with_autoreset(env, key, state, action, ctx)
+        reset_key, step_key = jax.random.split(key)
+        step_obs, step_state, reward, terminated, truncated, info = env.step(
+            step_key, state, action, ctx
+        )
+        # Reset whenever the episode ends, for either reason
+        done = jnp.logical_or(terminated, truncated)
+        reset_obs, reset_state = env.reset_from(reset_key, step_state, ctx)
+
+        def where_done(reset_v, step_v):
+            if _has_where(step_v):
+                return step_v.where(done, reset_v)
+            return jnp.where(done, reset_v, step_v)
+
+        next_obs = jax.tree.map(where_done, reset_obs, step_obs, is_leaf=_has_where)
+        next_state = jax.tree.map(
+            where_done, reset_state, step_state, is_leaf=_has_where
+        )
+        return next_obs, next_state, reward, terminated, truncated, info, step_obs
 
     vmapped = jax.vmap(step, in_axes=(0, 0, 0, None), axis_name=ENV_AXIS)
     obs, state, reward, terminated, truncated, info, pre_reset_obs = vmapped(
@@ -440,6 +458,11 @@ def vmap_step(
     )
     obs, reward, pre_reset_obs = tree_to_float32((obs, reward, pre_reset_obs))
     return obs, state, reward, terminated, truncated, info, pre_reset_obs
+
+
+def _has_where(x: Any) -> bool:
+    # Pytree nodes that know how to merge themselves, e.g. mjx.Data.where
+    return hasattr(x, "where")
 
 
 # Helpers #
