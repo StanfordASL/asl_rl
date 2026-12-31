@@ -40,12 +40,18 @@ def main():
     # at convergence. bfloat16 matmuls (as the world model's) are about 10% faster
     actor = MLP(
         env.action_dim,
-        (2048, 1024, 512, 256),
-        "elu",
+        hidden_dims=(2048, 1024, 512, 256),
+        activation="elu",
         output_init_scale=0.01,
         dtype="bfloat16",
     )
-    critic = MLP(1, (256, 128), "elu", output_init_scale=1.0, dtype="bfloat16")
+    critic = MLP(
+        1,
+        hidden_dims=(256, 128),
+        activation="elu",
+        output_init_scale=1.0,
+        dtype="bfloat16",
+    )
     world_model = WorldModel(env.action_dim, env_cfg.ctrl_dt, env.n_substeps)
 
     # We'll use wandb for this example, as training takes a while

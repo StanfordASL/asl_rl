@@ -27,7 +27,8 @@ class ModelState(NamedTuple):
 class ModelBasedEnvironment(Environment):
     """An env that can also observe and reward the world model's predictions
 
-    These are all for a single env, and must be differentiable (in qpos and qvel)
+    These are all for a single env. model_start and model_step must be
+    differentiable (in qpos and qvel)
     """
 
     history_length: int = 1
@@ -35,17 +36,17 @@ class ModelBasedEnvironment(Environment):
     histories)"""
 
     def model_state(self, state: State) -> ModelState:
-        # What to keep of an env state in the replay buffer
+        """What to keep of an env state in the replay buffer"""
         raise NotImplementedError
 
     def model_start(
         self, key: jax.Array, window: ModelState
     ) -> tuple[Observation, ModelState]:
-        # Start imagining from the last of `history_length` consecutive model states of
-        # an episode (a leading axis; before the episode starts, its first state is
-        # repeated). Returns its (noisy) observation, as env.step would, and the state
-        # to imagine from (which can carry more than the stored states, e.g. the
-        # observation history)
+        """Start imagining from the last of `history_length` consecutive model
+        states of an episode (a leading axis; before the episode starts, its first
+        state is repeated). Returns its (noisy) observation, as env.step would, and the
+        state to imagine from (which can carry more than the stored states, e.g. the
+        observation history)"""
         raise NotImplementedError
 
     def model_step(
@@ -56,12 +57,12 @@ class ModelBasedEnvironment(Environment):
         qpos: jax.Array,
         qvel: jax.Array,
     ) -> tuple[Observation, ModelState, jax.Array, jax.Array]:
-        # One imagined step, given the action and the world model's predicted qpos and
-        # qvel: the next observation, state, reward and termination probability (a
-        # smooth version of env.step's termination)
+        """One imagined step, given the action and the world model's predicted qpos
+        and qvel: the next observation, state, reward and termination probability (a
+        smooth version of env.step's termination)"""
         raise NotImplementedError
 
     def sim_params_mirror(self) -> Mirror:
-        # Only for symmetric training (with Environment.mirrors): the left-right
-        # Mirror of the sim_params
+        """Only for symmetric training (with Environment.mirrors): the left-right
+        Mirror of the sim_params"""
         raise NotImplementedError

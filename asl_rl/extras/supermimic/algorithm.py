@@ -190,9 +190,7 @@ def update_policy(
     actor_ema = optax.incremental_update(
         actor.params, training.actor_ema, 1.0 - cfg.ema_decay
     )
-    critic, value_loss = update_critic(
-        training.critic, jax.lax.stop_gradient(rollout), critic_key, cfg
-    )
+    critic, value_loss = update_critic(training.critic, rollout, critic_key, cfg)
     metrics = {
         "policy/imagined_return": -loss,
         "policy/imagined_survival": survival,

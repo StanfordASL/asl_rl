@@ -242,7 +242,8 @@ class TrackingEnv(ModelBasedEnvironment):
         )
 
     def _data_to_robot_motion(self, data: mjx.Data) -> Motion:
-        # Extract the motion-relevant quantities from the current mjx-warp sim data
+        # The motion-relevant quantities of the sim data (or of a predicted state's
+        # kinematics)
         ids = self.body_ids
         cvel = data.cvel[ids]  # cvel is [ang, lin] about subtree CoM
         com = data.subtree_com[self.body_root_ids]

@@ -51,7 +51,7 @@ class WorldModelNet(nn.Module):
     """MLP with LayerNorm; the output starts at zero (the semi-implicit prediction)"""
 
     out_dim: int
-    hidden_dims: tuple[int, ...] = (1024, 1024, 1024)
+    hidden_dims: tuple[int, ...]
     dtype: Any = jnp.bfloat16  # of the matmuls (the params and outputs are float32)
 
     @nn.compact
@@ -157,8 +157,13 @@ class WorldModel:
     hidden_dims: tuple[int, ...] = (1024, 1024, 1024)
 
     @property
+    def out_dim(self) -> int:
+        # Root position, rotation, linear and angular velocity, joint pos and vel
+        return 12 + 2 * self.num_joints
+
+    @property
     def net(self) -> WorldModelNet:
-        return WorldModelNet(12 + 2 * self.num_joints, self.hidden_dims)
+        return WorldModelNet(self.out_dim, self.hidden_dims)
 
     @property
     def drift_weight(self) -> float:
@@ -169,8 +174,8 @@ class WorldModel:
         """(params, normalizer), from a single (unbatched) state, action and sim_params"""
         x = _inputs(qpos, qvel, action, sim_params)
         params = self.net.init(key, x)["params"]
-        dim = 12 + 2 * self.num_joints
-        stats = {"input": x, "target": jnp.zeros(dim), "increment": jnp.zeros(dim)}
+        zeros = jnp.zeros(self.out_dim)
+        stats = {"input": x, "target": zeros, "increment": zeros}
         return params, Normalizer.create(stats)
 
     def predict(self, params, normalizer: Normalizer, qpos, qvel, action, sim_params):
