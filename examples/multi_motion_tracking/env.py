@@ -94,11 +94,6 @@ class TrackingConfig:
     adaptive_ema_alpha: float = 0.001
     adaptive_max_ratio: float = 100.0
 
-    # Actuation delay: the PD target follows the previous action for this many
-    # physics substeps (sampled per episode). Off by default, as in BeyondMimic; try
-    # (1, 3) for some robustness to delays on hardware
-    action_delay_substeps: tuple[int, int] = (0, 0)
-
     # Pushes and domain randomization. Random pushes are off by default, as the world
     # model can't predict them (try (0.5, 0.5, 0.2, 0.52, 0.52, 0.78) for evaluation)
     push_interval_range: tuple[float, float] = (1.0, 3.0)
@@ -127,7 +122,6 @@ class TrackingState:
     start_frame: jax.Array
     step: jax.Array
     last_act: jax.Array
-    action_delay: jax.Array
     push_interval_steps: jax.Array
     dr_params: DRParams
     sampler_failure_ema: jax.Array
@@ -213,7 +207,6 @@ class TrackingEnv(ModelBasedEnvironment):
                 np.full(nu, cfg.dr_encoder_bias_range[0]),
                 np.full(nu, cfg.dr_encoder_bias_range[1]),
             ),
-            ([cfg.action_delay_substeps[0]], [cfg.action_delay_substeps[1]]),
         ]
         self.sim_params_low = jnp.concatenate(
             [jnp.asarray(lo, float) for lo, _ in ranges]
@@ -276,7 +269,7 @@ class TrackingEnv(ModelBasedEnvironment):
 
     def _reset(self, key: jax.Array, failure_ema: jax.Array, dr_params: DRParams):
         cfg = self.cfg
-        frame_key, rsi_key, push_key, delay_key, sensor_key = jax.random.split(key, 5)
+        frame_key, rsi_key, push_key, sensor_key = jax.random.split(key, 4)
 
         model = randomize_model(
             self.mjx_model, dr_params, self.torso_id, self.foot_geom_ids
@@ -293,13 +286,11 @@ class TrackingEnv(ModelBasedEnvironment):
             minval=cfg.push_interval_range[0],
             maxval=cfg.push_interval_range[1],
         )
-        low, high = cfg.action_delay_substeps
         state = TrackingState(
             data=data,
             start_frame=frame,
             step=jnp.array(0, dtype=jnp.int32),
             last_act=jnp.zeros(self.nu),
-            action_delay=jax.random.randint(delay_key, (), low, high + 1),
             push_interval_steps=jnp.round(push_interval / cfg.ctrl_dt).astype(
                 jnp.int32
             ),
@@ -376,16 +367,17 @@ class TrackingEnv(ModelBasedEnvironment):
         return obs, next_state, reward, terminated, truncated, info
 
     def _sim_step(self, model, data, state: TrackingState, action) -> mjx.Data:
-        def substep(d, i):
-            delayed = jnp.where(i < state.action_delay, state.last_act, action)
-            ctrl = (
-                self.default_pose
-                + delayed * self.action_scale
-                - state.dr_params.encoder_bias
-            )
+        # No actuation delay: the world model would also need the previous action
+        ctrl = (
+            self.default_pose
+            + action * self.action_scale
+            - state.dr_params.encoder_bias
+        )
+
+        def substep(d, _):
             return mjx.step(model, d.replace(ctrl=ctrl)), None
 
-        data, _ = jax.lax.scan(substep, data, jnp.arange(self.n_substeps))
+        data, _ = jax.lax.scan(substep, data, length=self.n_substeps)
         return mjx.forward(model, data)  # refresh xpos, sensors, ... for the obs
 
     # Model-based training (see asl_rl/extras/supermimic) #
@@ -403,14 +395,7 @@ class TrackingEnv(ModelBasedEnvironment):
     def _sim_params(self, state: TrackingState) -> jax.Array:
         # Everything else that the dynamics depend on
         dr = state.dr_params
-        return jnp.concatenate(
-            [
-                dr.com_offset,
-                dr.foot_friction[None],
-                dr.encoder_bias,
-                state.action_delay[None].astype(jnp.float32),
-            ]
-        )
+        return jnp.concatenate([dr.com_offset, dr.foot_friction[None], dr.encoder_bias])
 
     def mirrors(self) -> tuple[Observation, Mirror]:
         # Left-right mirrors, matching the layouts of _get_obs
@@ -438,9 +423,8 @@ class TrackingEnv(ModelBasedEnvironment):
         return Observation(actor=actor, critic=critic), joints
 
     def sim_params_mirror(self) -> Mirror:
-        # COM offset, foot friction, encoder bias, action delay (see _sim_params)
-        one = Mirror.identity(1)
-        return Mirror.concat(VECTOR, one, self.joint_mirror, one)
+        # COM offset, foot friction, encoder bias (see _sim_params)
+        return Mirror.concat(VECTOR, Mirror.identity(1), self.joint_mirror)
 
     def model_start(
         self, key: jax.Array, window: ModelState
