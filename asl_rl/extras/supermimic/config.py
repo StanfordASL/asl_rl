@@ -11,13 +11,16 @@ class SuperMimicConfig:
     """Env steps collected per iteration (the inverse of the update-to-data ratio)"""
     action_noise: float = 0.1
     """Std of the Gaussian noise added to the policy's actions in the simulator"""
+    # NOTE: SuperMimic adds no action noise
     buffer_size: int = 1000
     """Replay buffer length, in env steps"""
     warmup_steps: int = 64
     """Env steps collected before the first update"""
 
     # World model
-    wm_learning_rate: float = 4e-4
+    wm_learning_rate: float = 1e-3
+    # NOTE: SuperMimic uses 2e-4, with a 2048-wide world model. Ours is 1024 wide (see
+    # WorldModel), which learns too slowly at lower rates
     wm_num_updates: int = 5
     """World model gradient steps per iteration"""
     wm_batch_size: int = 2048
@@ -26,7 +29,7 @@ class SuperMimicConfig:
     """Steps of open-loop prediction in each window"""
 
     # Policy
-    learning_rate: float = 1e-3
+    learning_rate: float = 1e-3  # NOTE: SuperMimic uses 2e-4
     lr_decay_iterations: int = 0
     """Decay the policy's learning rate linearly over this many iterations (0: constant)"""
     lr_final_ratio: float = 0.1
@@ -35,20 +38,24 @@ class SuperMimicConfig:
     """Imagined steps per policy update"""
     batch_size: int = 2048
     """Imagined rollouts per policy update, across all devices"""
+    # NOTE: SuperMimic uses 4096
     max_grad_norm: float = 1.0
     """Gradient clipping (by global norm) of the policy, critic and world model"""
-    symmetric: bool = False
+    # NOTE: SuperMimic clips each element of the policy's gradient to 0.1 instead
+    symmetric: bool = True
     """Keep the actor, critic and world model exactly left-right equivariant, by tying
-    their weights (see asl_rl/symmetry.py), rather than with a symmetry
-    loss. Needs env.mirrors()"""
+    their weights (see asl_rl/symmetry.py). Needs env.mirrors() and
+    env.sim_params_mirror()"""
+    # NOTE: SuperMimic has no symmetry (XMimic ties the weights, as here)
     gamma: float = 0.99
     lam: float = 0.95
-    """GAE lambda, for the critic's targets"""
+    """TD(lambda), for the critic's targets"""
     ema_decay: float = 0.995
     """The checkpointed actor is an exponential moving average of the trained one"""
+    # NOTE: SuperMimic checkpoints the trained actor itself
 
     # Critic
-    critic_learning_rate: float = 4e-4
+    critic_learning_rate: float = 4e-4  # NOTE: SuperMimic uses 2e-4, as for the actor
     critic_epochs: int = 5
     critic_minibatches: int = 4
 

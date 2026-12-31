@@ -141,6 +141,7 @@ class SuperMimicRunner:
             "actor",
             actor.apply,
             actor.init(actor_key, obs.actor)["params"],
+            # b2 as SuperMimic: a faster Adam EMA, to recover after gradient spikes
             skip_nonfinite(algorithm.muon(policy_lr, cfg.max_grad_norm, b2=0.95)),
         )
         self.training = TrainingState(

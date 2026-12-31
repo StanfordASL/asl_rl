@@ -31,8 +31,6 @@ def main():
         num_envs=args.num_envs,
         seed=args.seed,
         num_devices=args.num_gpus,
-        symmetric=True,
-        wm_learning_rate=1e-3,
         # Decaying the policy's learning rate over the run tracks more precisely
         lr_decay_iterations=args.iterations,
     )
