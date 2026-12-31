@@ -319,9 +319,9 @@ def update(
     if cfg.use_symmetry:
         assert mirrors is not None
         obs_mirror, action_mirror = mirrors
-        # Mirror in raw obs space (before normalization)
-        mirror_obs = symmetry.mirror_tree(obs_mirror, rollout.obs)
         if cfg.symmetry_loss_coef > 0.0:
+            # Mirror in raw obs space (before normalization)
+            mirror_obs = symmetry.mirror_tree(obs_mirror, rollout.obs)
             norm_mirror_obs = normalizer.normalize(mirror_obs)
     batch = Batch(
         norm_obs=normalizer.normalize(rollout.obs),
@@ -338,12 +338,10 @@ def update(
     metrics["learning_rate"] = get_lr(new_train_state, cfg)
 
     # Update normalizer
-    normalizer_obs = rollout.obs
+    new_normalizer = normalizer.update(rollout.obs)
     if cfg.use_symmetry:
-        # Include mirror obs into normalizer stats so it stays symmetric
-        normalizer_obs = jax.tree.map(
-            lambda a, b: jnp.concatenate([a, b]), rollout.obs, mirror_obs
-        )
-    new_normalizer = normalizer.update(normalizer_obs)
+        # Pool the stats with their mirror images (as if the mirrored obs were also
+        # seen), so that the normalizer stays symmetric
+        new_normalizer = symmetry.symmetrize_normalizer(new_normalizer, obs_mirror)
 
     return new_train_state, new_normalizer, metrics
