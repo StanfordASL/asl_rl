@@ -64,14 +64,5 @@ TRACKED_BODY_NAMES = (
     "right_wrist_yaw_link",
 )
 
-# End effectors checked by the body-position termination.
-EE_BODY_NAMES = (
-    "left_ankle_roll_link",
-    "right_ankle_roll_link",
-    "left_wrist_yaw_link",
-    "right_wrist_yaw_link",
-)
-
 # Indices into TRACKED_BODY_NAMES (and the motion's body axis)
 ANCHOR_IDX = TRACKED_BODY_NAMES.index(ANCHOR_BODY)
-EE_IDX = tuple(TRACKED_BODY_NAMES.index(n) for n in EE_BODY_NAMES)

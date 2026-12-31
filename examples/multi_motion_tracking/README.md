@@ -7,7 +7,7 @@ On top of the tracking example, this example adds:
 - **SuperMimic's task** (as its `proprio` actor, appendix A of the paper):
   - The actor sees only its sensors (projected gravity, IMU angular velocity, joint positions and velocities, all noisy, and the last action), and a goal of 10 reference frames, 5 steps apart, from the one the next reward scores. Each goal frame holds the joint positions and velocities, the anchor position relative to the first goal frame, and the anchor orientation relative to the robot's (as a 6D rotation). The goal is noise-free. `history_length=10` gives the actor its last 10 sensor frames, as in the paper (SuperMimic's code uses 1; see below)
   - The critic sees the robot's state, the same goal relative to the robot's anchor, and the (normalized) domain randomization parameters, with a 256-128 MLP
-  - A joint-limit penalty of -2 rather than -10, and no end-effector termination (`ee_termination=True` brings it back)
+  - A joint-limit penalty of -2 rather than -10, and no end-effector termination (it fails acrobatic motions whose hands or feet briefly lag the reference)
   - SuperMimic has no self-collision penalty (the policy is deterministic, so it can't exploit near-contacts to lower its action noise, the paper argues). We add a leg clearance cost (see below), as MimicNow and QMimic do, to keep the legs from knocking together on hardware
   - Foot friction from 0.3 to 1.2, and each env keeps its domain randomization across episodes, as SuperMimic's (mjlab) startup events
 - **Model-based training**: the env implements the extra methods needed by `asl_rl/extras/supermimic`

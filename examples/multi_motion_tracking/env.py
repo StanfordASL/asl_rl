@@ -74,10 +74,6 @@ class TrackingConfig:
     # Tracking terminations
     anchor_pos_threshold: float = 0.25  # z only
     anchor_ori_threshold: float = 0.8  # projected gravity z
-    # BeyondMimic's end-effector (feet, hands) height termination, which SuperMimic
-    # drops. On BONES-SEED it halved the clips whose feet or hands drift > 0.25 m
-    ee_termination: bool = False
-    ee_body_pos_threshold: float = 0.25  # z only
     # Smooth terminations for model-based training: sigmoid width, as a fraction of
     # each threshold
     termination_softness: float = 0.05
@@ -316,7 +312,7 @@ class TrackingEnv(ModelBasedEnvironment):
         robot_motion = Motion.from_data(data, self.body_ids, self.body_root_ids)
         reanchored_motion = reanchor(ref_motion, robot_motion, g1.ANCHOR_IDX)
 
-        errors = self._failure_errors(ref_motion, robot_motion, reanchored_motion)
+        errors = self._failure_errors(ref_motion, robot_motion)
         reasons = {k: jnp.any(v > 1.0) for k, v in errors.items()}
         reasons["nan"] = jnp.isnan(data.qpos).any() | jnp.isnan(data.qvel).any()
         terminated = jnp.any(jnp.stack(list(reasons.values())))
@@ -447,7 +443,7 @@ class TrackingEnv(ModelBasedEnvironment):
         reward = jnp.clip(
             sum(terms.values()) * cfg.ctrl_dt, -cfg.reward_clip, cfg.reward_clip
         )
-        errors = self._failure_errors(ref_motion, robot_motion, reanchored_motion)
+        errors = self._failure_errors(ref_motion, robot_motion)
         errors = jnp.concatenate([jnp.atleast_1d(e) for e in errors.values()])
         survival = jnp.prod(jax.nn.sigmoid((1.0 - errors) / cfg.termination_softness))
         sensors = self._sensors(data, action, task.encoder_bias, key)
@@ -632,13 +628,10 @@ class TrackingEnv(ModelBasedEnvironment):
         return jnp.min(distance - radius[left, None] - radius[right])
 
     def _failure_errors(
-        self,
-        ref_motion: Motion,
-        robot_motion: Motion,
-        reanchored_motion: Motion,
+        self, ref_motion: Motion, robot_motion: Motion
     ) -> dict[str, jax.Array]:
         # Tracking errors relative to their termination thresholds (> 1 = failure)
-        cfg, anchor, ee = self.cfg, g1.ANCHOR_IDX, np.array(g1.EE_IDX)
+        cfg, anchor = self.cfg, g1.ANCHOR_IDX
         gravity = jnp.array([0.0, 0.0, -1.0])
         ori_error = (
             mu.quat_apply_inverse(ref_motion.body_quat_w[anchor], gravity)[2]
@@ -647,16 +640,10 @@ class TrackingEnv(ModelBasedEnvironment):
         anchor_z_error = (
             ref_motion.body_pos_w[anchor, 2] - robot_motion.body_pos_w[anchor, 2]
         )
-        errors = {
+        return {
             "bad_anchor_pos": jnp.abs(anchor_z_error) / cfg.anchor_pos_threshold,
             "bad_anchor_ori": jnp.abs(ori_error) / cfg.anchor_ori_threshold,
         }
-        if cfg.ee_termination:
-            ee_z_error = (
-                reanchored_motion.body_pos_w[ee, 2] - robot_motion.body_pos_w[ee, 2]
-            )
-            errors["bad_ee_pos"] = jnp.abs(ee_z_error) / cfg.ee_body_pos_threshold
-        return errors
 
     def _metrics(
         self,
