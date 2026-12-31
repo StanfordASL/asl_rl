@@ -51,10 +51,7 @@ class Motion:
         cls, motion_file: str | Path, model: mujoco.MjModel, body_ids: Sequence[int]
     ) -> "Motion":
         """Load a frax.ik motion, keeping the bodies with these MuJoCo body ids"""
-        joint_names = [model.joint(i).name for i in range(1, model.njnt)]
-        q = load_qpos(motion_file, joint_names)
-        arrays = reference_terms(model, q, np.asarray(body_ids))
-        return cls(**{k: jnp.asarray(v, dtype=jnp.float32) for k, v in arrays.items()})
+        return cls.load_clips([motion_file], model, body_ids)[0]
 
     @classmethod
     def load_clips(
@@ -65,9 +62,17 @@ class Motion:
     ) -> tuple["Motion", jax.Array]:
         """Load several motions, concatenated in time, and the last frame of the clip
         that each frame belongs to"""
-        clips = [cls.load(f, model, body_ids) for f in motion_files]
-        motion = jax.tree.map(lambda *x: jnp.concatenate(x), *clips)
-        lengths = [clip.num_frames for clip in clips]
+        joint_names = [model.joint(i).name for i in range(1, model.njnt)]
+        body_ids = np.asarray(body_ids)
+        clips = []
+        for f in motion_files:
+            terms = reference_terms(model, load_qpos(f, joint_names), body_ids)
+            clips.append({k: v.astype(np.float32) for k, v in terms.items()})
+        # Concatenated on the host, so that the device only ever holds one copy
+        motion = cls(
+            **{k: jnp.asarray(np.concatenate([c[k] for c in clips])) for k in clips[0]}
+        )
+        lengths = [len(c["joint_pos"]) for c in clips]
         clip_end = np.repeat(np.cumsum(lengths) - 1, lengths)
         return motion, jnp.asarray(clip_end, dtype=jnp.int32)
 
