@@ -224,16 +224,8 @@ class OnPolicyRunner:
             self.cfg,
             mirrors=self.mirrors,
         )
-        all_metrics = episode_metrics(
-            jnp.logical_or(rollout.terminated, rollout.truncated),
-            cumulative_stats,
-            {
-                "mean_reward": rollout.reward,
-                "action_std": rollout.policy_output.std,
-            }
-            | rollout.info
-            | update_metrics
-            | reward_metrics,
+        all_metrics = _compute_metrics(
+            rollout, cumulative_stats, update_metrics | reward_metrics
         )
 
         next_runner_state = RunnerState(
@@ -450,35 +442,6 @@ def vmap_step(
     return obs, state, reward, terminated, truncated, info, pre_reset_obs
 
 
-def episode_metrics(
-    done: jax.Array, stats: EpisodeStats, metrics: dict[str, jax.Array]
-) -> dict[str, jax.Array]:
-    """An iteration's metrics, averaged across devices: the mean return and length of
-    the episodes that ended (`stats` at each step, including it), plus the mean of
-    each of `metrics` (e.g. the reward, the env's info and the update's metrics)"""
-    episode = {
-        "num_completed_episodes": jnp.sum(done),
-        "episode_return_sum": jnp.sum(stats.episode_return, where=done),
-        "episode_length_sum": jnp.sum(stats.episode_length, where=done),
-    }
-    overlap = episode.keys() & metrics.keys()
-    if overlap:
-        raise ValueError(f"Metric keys {overlap} conflict with episode metrics")
-    metrics = episode | {k: jnp.mean(v) for k, v in metrics.items()}
-
-    # One all-reduce for every metric (with shared float32 dtype)
-    metrics = {k: v.astype(jnp.float32) for k, v in metrics.items()}
-    metrics = jax.lax.pmean(metrics, DEVICE_AXIS)
-
-    # Avoid division by 0 when there are no completed episodes
-    num_episodes = jnp.maximum(metrics["num_completed_episodes"], 1e-6)
-    metrics["mean_episode_return"] = metrics.pop("episode_return_sum") / num_episodes
-    metrics["mean_episode_length"] = metrics.pop("episode_length_sum") / num_episodes
-    # "Undo" the pmean by multiplying back the number of devices
-    metrics["num_completed_episodes"] *= jax.lax.axis_size(DEVICE_AXIS)
-    return metrics
-
-
 # Helpers #
 
 
@@ -540,6 +503,39 @@ def _collect_rollout(
     carry = (env_state, obs, episode_stats)
     final_carry, (rollout, cumulative_stats) = jax.lax.scan(_env_step, carry, step_keys)
     return final_carry, rollout, cumulative_stats
+
+
+def _compute_metrics(
+    rollout: ppo.Transition,
+    cumulative_stats: EpisodeStats,
+    update_metrics: dict[str, jax.Array],
+) -> dict[str, jax.Array]:
+    """Training metrics for one iteration, averaged across devices."""
+    done = jnp.logical_or(rollout.terminated, rollout.truncated)
+    metrics = {
+        "num_completed_episodes": jnp.sum(done),
+        "episode_return_sum": jnp.sum(cumulative_stats.episode_return, where=done),
+        "episode_length_sum": jnp.sum(cumulative_stats.episode_length, where=done),
+        "mean_reward": jnp.mean(rollout.reward),
+        "action_std": jnp.mean(rollout.policy_output.std),
+        **update_metrics,
+    }
+    overlap = metrics.keys() & rollout.info.keys()
+    if overlap:
+        raise ValueError(f"Env info keys {overlap} conflict with built-in metrics")
+    metrics |= {k: jnp.mean(v) for k, v in rollout.info.items()}
+
+    # One all-reduce for every metric (with shared float32 dtype)
+    metrics = {k: v.astype(jnp.float32) for k, v in metrics.items()}
+    metrics = jax.lax.pmean(metrics, DEVICE_AXIS)
+
+    # Avoid division by 0 when there are no completed episodes
+    num_episodes = jnp.maximum(metrics["num_completed_episodes"], 1e-6)
+    metrics["mean_episode_return"] = metrics.pop("episode_return_sum") / num_episodes
+    metrics["mean_episode_length"] = metrics.pop("episode_length_sum") / num_episodes
+    # "Undo" the pmean by multiplying back the number of devices
+    metrics["num_completed_episodes"] *= jax.lax.axis_size(DEVICE_AXIS)
+    return metrics
 
 
 def _check_actor_critic_shapes(

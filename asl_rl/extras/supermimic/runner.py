@@ -26,7 +26,6 @@ from asl_rl.model import MLP
 from asl_rl.normalizer import Normalizer
 from asl_rl.runner import (
     EpisodeStats,
-    episode_metrics,
     make_mesh,
     vmap_reset,
     vmap_step,
@@ -279,12 +278,7 @@ class SuperMimicRunner:
         training, policy_metrics = algorithm.update_policy(
             training, buffer, policy_key, self.env, self.world_model, cfg
         )
-        _, reward, done, stats, info = rollout
-        metrics = episode_metrics(
-            done,
-            stats,
-            {"mean_reward": reward} | info | wm_metrics | policy_metrics,
-        )
+        metrics = _metrics(rollout, wm_metrics | policy_metrics)
         return runner_state._replace(training=training, key=next_key), metrics
 
     # Main loop #
@@ -395,6 +389,27 @@ class SuperMimicRunner:
         self.current_learning_iteration = save_dict["iter"]
         self.key = jax.random.fold_in(self.key, self.current_learning_iteration)
         print(f"Loaded checkpoint from {path} (iteration {save_dict['iter']})")
+
+
+def _metrics(rollout, update_metrics: dict[str, jax.Array]) -> dict[str, jax.Array]:
+    """Training metrics for one iteration, averaged across devices (as the PPO
+    runner's, which takes a PPO rollout)"""
+    _, reward, done, stats, info = rollout
+    metrics = {
+        "num_completed_episodes": jnp.sum(done),
+        "episode_return_sum": jnp.sum(stats.episode_return, where=done),
+        "episode_length_sum": jnp.sum(stats.episode_length, where=done),
+        "mean_reward": jnp.mean(reward),
+        **update_metrics,
+    }
+    metrics |= {k: jnp.mean(v) for k, v in info.items()}
+    metrics = {k: v.astype(jnp.float32) for k, v in metrics.items()}
+    metrics = jax.lax.pmean(metrics, DEVICE_AXIS)
+    num_episodes = jnp.maximum(metrics["num_completed_episodes"], 1e-6)
+    metrics["mean_episode_return"] = metrics.pop("episode_return_sum") / num_episodes
+    metrics["mean_episode_length"] = metrics.pop("episode_length_sum") / num_episodes
+    metrics["num_completed_episodes"] *= jax.lax.axis_size(DEVICE_AXIS)
+    return metrics
 
 
 def skip_nonfinite(tx: optax.GradientTransformation) -> optax.GradientTransformation:
