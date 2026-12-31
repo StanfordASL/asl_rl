@@ -26,6 +26,8 @@ import mujoco
 import numpy as np
 from flax import struct
 
+from asl_rl.extras import math_utils as mu
+
 FPS = 50.0
 
 
@@ -69,6 +71,21 @@ class Motion:
         clip_end = np.repeat(np.cumsum(lengths) - 1, lengths)
         return motion, jnp.asarray(clip_end, dtype=jnp.int32)
 
+    @classmethod
+    def from_data(cls, data, body_ids: jax.Array, root_ids: jax.Array) -> "Motion":
+        """A simulated robot's motion (a single instant), for these bodies, from (mjx)
+        data after kinematics and com_vel. `root_ids`: the bodies' model.body_rootid"""
+        cvel = data.cvel[body_ids]  # [angular, linear] about the subtree COM
+        offset = data.subtree_com[root_ids] - data.xpos[body_ids]
+        return cls(
+            joint_pos=data.qpos[7:],
+            joint_vel=data.qvel[6:],
+            body_pos_w=data.xpos[body_ids],
+            body_quat_w=data.xquat[body_ids],
+            body_lin_vel_w=cvel[:, 3:] - jnp.cross(cvel[:, :3], offset),
+            body_ang_vel_w=cvel[:, :3],
+        )
+
     @property
     def num_frames(self) -> int:
         """Trajectory length"""
@@ -91,6 +108,25 @@ def load_qpos(motion_file: str | Path, joint_names: Sequence[str]) -> np.ndarray
         names = [str(n) for n in f["joint_names"]]
     q = np.concatenate([q[:, :7], q[:, [7 + names.index(n) for n in joint_names]]], 1)
     return resample(q, fps)
+
+
+def reanchor(ref_motion: Motion, robot_motion: Motion, anchor: int) -> Motion:
+    """The reference motion (an instant), moved to the xy position and yaw of the
+    robot's anchor body (an index into the tracked bodies), as BeyondMimic"""
+    ref_anchor_pos = ref_motion.body_pos_w[anchor]
+    ref_anchor_quat = ref_motion.body_quat_w[anchor]
+    delta_pos = robot_motion.body_pos_w[anchor].at[2].set(ref_anchor_pos[2])
+    delta_ori = mu.yaw_quat(
+        mu.quat_mul(robot_motion.body_quat_w[anchor], mu.quat_inv(ref_anchor_quat))
+    )
+    delta_ori = jnp.broadcast_to(delta_ori, ref_motion.body_quat_w.shape)
+    return ref_motion.replace(
+        body_pos_w=delta_pos
+        + mu.quat_apply(delta_ori, ref_motion.body_pos_w - ref_anchor_pos),
+        body_quat_w=mu.quat_mul(delta_ori, ref_motion.body_quat_w),
+        body_lin_vel_w=mu.quat_apply(delta_ori, ref_motion.body_lin_vel_w),
+        body_ang_vel_w=mu.quat_apply(delta_ori, ref_motion.body_ang_vel_w),
+    )
 
 
 def reference_terms(

@@ -16,7 +16,7 @@ from mujoco import mjx
 from asl_rl import ENV_AXIS, Environment, Observation
 from asl_rl.extras import math_utils as mu
 from asl_rl.extras.adaptive_sampling import AdaptiveSampler
-from asl_rl.extras.motion import Motion
+from asl_rl.extras.motion import Motion, reanchor
 
 
 @dataclass(frozen=True)
@@ -162,21 +162,6 @@ class TrackingEnv(Environment):
     def _frame(self, state: TrackingState) -> jax.Array:
         return jnp.minimum(state.start_frame + state.step, self.motion.num_frames - 1)
 
-    def _data_to_robot_motion(self, data: mjx.Data) -> Motion:
-        # Extract the motion-relevant quantities from the current mjx-warp sim data
-        ids = self.body_ids
-        cvel = data.cvel[ids]  # cvel is [ang, lin] about subtree CoM
-        com = data.subtree_com[self.body_root_ids]
-        lin_vel = cvel[:, 3:] - jnp.cross(cvel[:, :3], com - data.xpos[ids])
-        return Motion(
-            joint_pos=data.qpos[7:],
-            joint_vel=data.qvel[6:],
-            body_pos_w=data.xpos[ids],
-            body_quat_w=data.xquat[ids],
-            body_lin_vel_w=lin_vel,
-            body_ang_vel_w=cvel[:, :3],
-        )
-
     def reset(self, key: jax.Array, ctx=None) -> tuple[Observation, TrackingState]:
         return self._reset(key, self.sampler.init())
 
@@ -237,8 +222,8 @@ class TrackingEnv(Environment):
         next_state = state.replace(data=data, step=state.step + 1, last_act=action)
         frame = self._frame(next_state)
         ref_motion = self.motion[frame]
-        robot_motion = self._data_to_robot_motion(data)
-        reanchored_motion = reanchor(ref_motion, robot_motion)
+        robot_motion = Motion.from_data(data, self.body_ids, self.body_root_ids)
+        reanchored_motion = reanchor(ref_motion, robot_motion, g1.ANCHOR_IDX)
 
         reasons = self._failures(data, ref_motion, robot_motion, reanchored_motion)
         terminated = jnp.any(jnp.stack(list(reasons.values())))
@@ -287,7 +272,7 @@ class TrackingEnv(Environment):
     def _get_obs(self, state: TrackingState, key: jax.Array) -> Observation:
         cfg, data = self.cfg, state.data
         ref_motion = self.motion[self._frame(state)]
-        robot_motion = self._data_to_robot_motion(data)
+        robot_motion = Motion.from_data(data, self.body_ids, self.body_root_ids)
         anchor = g1.ANCHOR_IDX
         anchor_pos, anchor_quat = (
             robot_motion.body_pos_w[anchor],
@@ -461,25 +446,6 @@ class TrackingEnv(Environment):
 
 
 # Helpers #
-
-
-def reanchor(ref_motion: Motion, robot_motion: Motion) -> Motion:
-    """The reference motion, moved to the robot's anchor xy position and yaw"""
-    anchor = g1.ANCHOR_IDX
-    ref_anchor_pos = ref_motion.body_pos_w[anchor]
-    ref_anchor_quat = ref_motion.body_quat_w[anchor]
-    delta_pos = robot_motion.body_pos_w[anchor].at[2].set(ref_anchor_pos[2])
-    delta_ori = mu.yaw_quat(
-        mu.quat_mul(robot_motion.body_quat_w[anchor], mu.quat_inv(ref_anchor_quat))
-    )
-    delta_ori = jnp.broadcast_to(delta_ori, ref_motion.body_quat_w.shape)
-    return ref_motion.replace(
-        body_pos_w=delta_pos
-        + mu.quat_apply(delta_ori, ref_motion.body_pos_w - ref_anchor_pos),
-        body_quat_w=mu.quat_mul(delta_ori, ref_motion.body_quat_w),
-        body_lin_vel_w=mu.quat_apply(delta_ori, ref_motion.body_lin_vel_w),
-        body_ang_vel_w=mu.quat_apply(delta_ori, ref_motion.body_ang_vel_w),
-    )
 
 
 # TODO: decide if this should take in a yaw-invariant orientation?
