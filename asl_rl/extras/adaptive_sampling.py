@@ -24,7 +24,8 @@ class AdaptiveSampler:
     ema_alpha: float
     """EMA smoothing factor for failure rate updates over time"""
     pool_axis: str | None = None
-    """vmap axis to pool failure counts, typically asl_rl.ENV_AXIS. None: keep per-env stats"""
+    """Axis to also pool failure counts over, typically asl_rl.DEVICE_AXIS (the counts
+    are always pooled over the batch of envs that update takes)"""
     max_ratio: float = float("inf")
     """Cap on a bin's failure-driven probability, as a multiple of uniform, so that a
     few hard bins don't take all of the failure-driven starts"""
@@ -75,9 +76,9 @@ class AdaptiveSampler:
     def update(
         self, failure_ema: jax.Array, frame: jax.Array, failed: jax.Array
     ) -> jax.Array:
-        """Update the failure rate tracking at each env step"""
-        fail = jax.nn.one_hot(self.frame_bin(frame), self.num_bins) * failed
+        """Update the failure statistics from a step of a batch of envs (each env's
+        frame and whether it failed)"""
+        fail = jnp.zeros(self.num_bins).at[self.frame_bin(frame)].add(failed)
         if self.pool_axis is not None:
-            # Pool failure statistics across envs
             fail = jax.lax.psum(fail, self.pool_axis)
         return (1.0 - self.ema_alpha) * failure_ema + self.ema_alpha * fail

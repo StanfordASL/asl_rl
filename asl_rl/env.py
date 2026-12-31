@@ -27,13 +27,13 @@ class Environment:
 
     # Required methods
 
-    def reset(self, key: jax.Array, ctx=None) -> tuple[Observation, State]:
+    def reset(self, key: jax.Array, shared=None) -> tuple[Observation, State]:
         """Reset the environment
 
         Args:
             key (jax.Array): JAX random key
-            ctx (Any, optional): Optional additional static data/context that is not
-                closed over in the compiled code. Defaults to None.
+            shared (Any, optional): State shared by all envs (see init_shared).
+                Defaults to None.
 
         Returns:
             reset_obs (Observation): The observation at the reset state
@@ -42,7 +42,7 @@ class Environment:
         raise NotImplementedError
 
     def step(
-        self, key: jax.Array, state: State, action: jax.Array, ctx=None
+        self, key: jax.Array, state: State, action: jax.Array, shared=None
     ) -> tuple[Observation, State, jax.Array, jax.Array, jax.Array, dict[str, Any]]:
         """Step the environment
 
@@ -51,8 +51,8 @@ class Environment:
             state (State): Environment state. This can be any pytree, depending on
                 how your env holds state info
             action (jax.Array): Action to take, of size action_dim
-            ctx (Any, optional): Optional additional static data/context that is not
-                closed over in the compiled code. Defaults to None.
+            shared (Any, optional): State shared by all envs (see init_shared).
+                Defaults to None.
 
         Returns:
             obs (Observation): The observation at the next state
@@ -71,41 +71,61 @@ class Environment:
 
     # Advanced / optional methods
 
-    # NOTE: This might not be needed after jax>=0.12.1 (handled
-    # automatically, see docs on JAX_USE_SIMPLIFIED_JAXPR_CONSTANTS)
-    def context(self) -> Any | None:
-        """Static data passed to the step/reset methods that is not closed over
-        [advanced feature]
+    def init_shared(self) -> Any:
+        """The initial state shared by all envs [advanced feature]
 
-        This is usually None for most envs, unless using a large dataset
+        Each env reads it (unbatched) in reset, reset_from and step, and
+        update_shared updates it once per step, from all envs' steps: for instance,
+        adaptive RSI's failure statistics, pooled across envs
 
         Returns:
-            Any | None: Env context. Defaults to None.
+            Any: A pytree, or None (the default) for envs without shared state
         """
         return None
 
+    def update_shared(
+        self, shared: Any, state: State, terminated: jax.Array, truncated: jax.Array
+    ) -> Any:
+        """Update the shared state after a step of all envs [advanced feature]
+
+        Called once per step, before the envs that are done reset (so that they reset
+        from the updated shared state). With several devices, each device must
+        compute the same result (e.g. by a psum over DEVICE_AXIS)
+
+        Args:
+            shared (Any): The shared state
+            state (State): Each env's state after the step, before any reset (batched)
+            terminated (jax.Array): Each env's termination (batched)
+            truncated (jax.Array): Each env's truncation (batched)
+
+        Returns:
+            Any: The next shared state
+        """
+        del state, terminated, truncated  # Default: no shared state to update
+        return shared
+
     def reset_from(
-        self, key: jax.Array, state: State, ctx=None
+        self, key: jax.Array, state: State, shared=None
     ) -> tuple[Observation, State]:
         """Reset given the final state of the previous episode
         [advanced feature]
 
-        This is necessary for cross-episode stats (for instance, adaptive RSI
-        which continually tracks the states at which failures occur)
+        This is necessary for per-env state that carries over between episodes
+        (for instance, domain randomization that is fixed for each env)
 
         Args:
             key (jax.Array): JAX random key
             state (State): Environment state. This can be any pytree, depending on
                 how your env holds state info
-            ctx (Any, optional): Optional additional static data/context that is not
-                closed over in the compiled code. Defaults to None.
+            shared (Any, optional): State shared by all envs (see init_shared).
+                Defaults to None.
 
         Returns:
             reset_obs (Observation): The observation at the reset state
             reset_state (State): The reset state
         """
         del state  # Default implementation just reverts to standard reset()
-        return self.reset(key, ctx)
+        return self.reset(key, shared)
 
     def mirrors(self) -> tuple[Observation, Mirror]:
         """The env's left-right symmetry: how its observations and actions mirror
@@ -144,7 +164,7 @@ def check_mirrors(env: Environment) -> None:
         raise NotImplementedError(
             "Symmetry requires the env to implement mirrors"
         ) from e
-    obs_shapes, _ = jax.eval_shape(env.reset, jax.random.PRNGKey(0), env.context())
+    obs_shapes, _ = jax.eval_shape(env.reset, jax.random.PRNGKey(0), env.init_shared())
     sizes = jax.tree.map(lambda x: x.shape[-1], obs_shapes)
     if jax.tree.map(len, obs_mirror) != sizes:
         raise ValueError(

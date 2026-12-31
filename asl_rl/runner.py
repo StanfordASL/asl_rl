@@ -45,6 +45,7 @@ class RunnerState(NamedTuple):
     train_state: TrainState
     normalizer: Normalizer
     env_state: State
+    env_shared: Any  # state shared by all envs (see Environment.init_shared)
     obs: Observation
     episode_stats: EpisodeStats
     key: jax.Array
@@ -55,6 +56,7 @@ RUNNER_STATE_PARTITION_SPECS = RunnerState(
     train_state=P(),
     normalizer=P(),
     env_state=P(DEVICE_AXIS),
+    env_shared=P(),
     obs=P(DEVICE_AXIS),
     episode_stats=P(DEVICE_AXIS),
     key=P(),
@@ -87,7 +89,6 @@ class OnPolicyRunner:
         # Handle replications
         replicate_attrs(env, self.replicated)
         replicate_attrs(learned_reward, self.replicated)
-        self.env_ctx = jax.device_put(env.context(), self.replicated)
 
         # Seed / keys
         self.key = jax.random.PRNGKey(self.cfg.seed)
@@ -106,7 +107,7 @@ class OnPolicyRunner:
             jax.shard_map(
                 self._update_step,
                 mesh=mesh,
-                in_specs=(RUNNER_STATE_PARTITION_SPECS, P()),
+                in_specs=(RUNNER_STATE_PARTITION_SPECS,),
                 out_specs=(RUNNER_STATE_PARTITION_SPECS, P()),
                 check_vma=False,  # TODO: Check if needed (MJX-Warp)
             ),
@@ -119,7 +120,7 @@ class OnPolicyRunner:
         probe_keys = jax.device_put(
             jax.random.split(probe_key, self.cfg.num_envs), self.sharded
         )
-        batch_obs, _ = jax.eval_shape(self._jit_reset, probe_keys, self.env_ctx)
+        batch_obs, _ = jax.eval_shape(self._jit_reset, probe_keys, env.init_shared())
         obs_template = jax.tree.map(
             lambda x: jnp.zeros(x.shape[1:], x.dtype), batch_obs
         )
@@ -179,27 +180,26 @@ class OnPolicyRunner:
             "critic": critic.to_dict() if type(critic) is MLP else None,
         }
 
-    def _update_step(self, runner_state: RunnerState, ctx):
+    def _update_step(self, runner_state: RunnerState):
         next_key, local_key = jax.random.split(runner_state.key)
         # Maintain randomness across devices even though the key is replicated
         local_key = jax.random.fold_in(local_key, jax.lax.axis_index(DEVICE_AXIS))
         rollout_key, update_key = jax.random.split(local_key)
 
         # Collect rollout trajectory
-        (next_env_state, next_obs, next_episode_stats), rollout, cumulative_stats = (
-            _collect_rollout(
-                self.env,
-                runner_state.train_state,
-                runner_state.normalizer,
-                runner_state.env_state,
-                runner_state.obs,
-                runner_state.episode_stats,
-                rollout_key,
-                num_steps=self.cfg.num_steps_per_env,
-                num_envs=self.cfg.num_envs_per_device,
-                ctx=ctx,
-            )
+        next_carry, rollout, cumulative_stats = _collect_rollout(
+            self.env,
+            runner_state.train_state,
+            runner_state.normalizer,
+            runner_state.env_state,
+            runner_state.env_shared,
+            runner_state.obs,
+            runner_state.episode_stats,
+            rollout_key,
+            num_steps=self.cfg.num_steps_per_env,
+            num_envs=self.cfg.num_envs_per_device,
         )
+        next_env_state, next_env_shared, next_obs, next_episode_stats = next_carry
 
         # Learned reward (for PPO only: logged returns are from the env's reward)
         ppo_rollout = rollout
@@ -231,6 +231,7 @@ class OnPolicyRunner:
             train_state=new_train_state,
             normalizer=new_normalizer,
             env_state=next_env_state,
+            env_shared=next_env_shared,
             obs=next_obs,
             episode_stats=next_episode_stats,
             key=next_key,
@@ -243,7 +244,8 @@ class OnPolicyRunner:
         reset_keys = jax.device_put(
             jax.random.split(reset_key, self.cfg.num_envs), self.sharded
         )
-        obs, env_state = self._jit_reset(reset_keys, self.env_ctx)
+        env_shared = jax.device_put(self.env.init_shared(), self.replicated)
+        obs, env_state = self._jit_reset(reset_keys, env_shared)
         episode_stats = jax.device_put(
             EpisodeStats.create(self.cfg.num_envs), self.sharded
         )
@@ -262,6 +264,7 @@ class OnPolicyRunner:
             train_state=jax.device_put(train_state, self.replicated),
             normalizer=jax.device_put(normalizer, self.replicated),
             env_state=env_state,
+            env_shared=env_shared,
             obs=obs,
             episode_stats=episode_stats,
             key=jax.device_put(training_key, self.replicated),
@@ -270,9 +273,7 @@ class OnPolicyRunner:
 
         print("Compiling training loop...")
         start_compile = time.time()
-        compiled_update = self._jit_update_step.lower(
-            runner_state, self.env_ctx
-        ).compile()
+        compiled_update = self._jit_update_step.lower(runner_state).compile()
         compile_time = time.time() - start_compile
         print(f"Compilation finished in {compile_time:.2f} seconds.")
 
@@ -287,7 +288,7 @@ class OnPolicyRunner:
         interval_start = time.time()
         iters_since_log = 0
         for iteration in range(first_iteration, last_iteration + 1):
-            runner_state, metrics = compiled_update(runner_state, self.env_ctx)
+            runner_state, metrics = compiled_update(runner_state)
             iters_since_log += 1
 
             should_save = self._is_save_iteration(iteration)
@@ -414,30 +415,40 @@ def make_mesh(num_devices: int) -> Mesh:
 
 
 def vmap_reset(
-    env: Environment, keys: jax.Array, ctx=None
+    env: Environment, keys: jax.Array, shared: Any = None
 ) -> tuple[Observation, State]:
     """Reset a batch of environments"""
     vmapped = jax.vmap(env.reset, in_axes=(0, None), axis_name=ENV_AXIS)
-    obs, state = vmapped(keys, ctx)
+    obs, state = vmapped(keys, shared)
     # Cast so that learning is in float32 even if the env uses another dtype
     return tree_to_float32(obs), state
 
 
 def vmap_step(
-    env: Environment, keys: jax.Array, state: State, action: jax.Array, ctx=None
+    env: Environment, keys: jax.Array, state: State, action: jax.Array, shared: Any
 ) -> tuple[
-    Observation, State, jax.Array, jax.Array, jax.Array, dict[str, Any], Observation
+    Observation,
+    State,
+    Any,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    dict[str, Any],
+    Observation,
 ]:
-    """Step a batch of environments, with auto-reset"""
+    """Step a batch of environments, with auto-reset. The state shared by all envs
+    is updated in between (see Environment.update_shared), so that the envs that
+    reset do so from the updated shared state"""
+    reset_keys, step_keys = jnp.moveaxis(jax.vmap(jax.random.split)(keys), 1, 0)
+    vmapped_step = jax.vmap(env.step, in_axes=(0, 0, 0, None), axis_name=ENV_AXIS)
+    step_obs, step_state, reward, terminated, truncated, info = vmapped_step(
+        step_keys, state, action, shared
+    )
+    shared = env.update_shared(shared, step_state, terminated, truncated)
 
-    # Auto-resetting step method
-    def step(key, state, action, ctx):
-        reset_key, step_key = jax.random.split(key)
-        step_obs, step_state, reward, terminated, truncated, info = env.step(
-            step_key, state, action, ctx
-        )
-        done = jnp.logical_or(terminated, truncated)
-        reset_obs, reset_state = env.reset_from(reset_key, step_state, ctx)
+    # Auto-reset
+    def reset_if_done(key, step_obs, step_state, done, shared):
+        reset_obs, reset_state = env.reset_from(key, step_state, shared)
 
         def where_done(reset_v, step_v):
             if _has_where(step_v):
@@ -449,17 +460,19 @@ def vmap_step(
         next_state = jax.tree.map(
             where_done, reset_state, step_state, is_leaf=_has_where
         )
-        # Note: we also return the pre-reset observation at the end so
-        # that we can bootstrap the value of truncated episodes
-        return next_obs, next_state, reward, terminated, truncated, info, step_obs
+        return next_obs, next_state
 
-    vmapped = jax.vmap(step, in_axes=(0, 0, 0, None), axis_name=ENV_AXIS)
-    obs, state, reward, terminated, truncated, info, pre_reset_obs = vmapped(
-        keys, state, action, ctx
+    done = jnp.logical_or(terminated, truncated)
+    vmapped_reset = jax.vmap(
+        reset_if_done, in_axes=(0, 0, 0, 0, None), axis_name=ENV_AXIS
     )
+    obs, state = vmapped_reset(reset_keys, step_obs, step_state, done, shared)
+    # Note: we also return the pre-reset observation at the end so that we can
+    # bootstrap the value of truncated episodes
+    pre_reset_obs = step_obs
     # Cast so that learning is in float32 even if the env uses another dtype
     obs, reward, pre_reset_obs = tree_to_float32((obs, reward, pre_reset_obs))
-    return obs, state, reward, terminated, truncated, info, pre_reset_obs
+    return obs, state, shared, reward, terminated, truncated, info, pre_reset_obs
 
 
 def _has_where(x: Any) -> bool:
@@ -475,16 +488,16 @@ def _collect_rollout(
     train_state: TrainState,
     normalizer: Normalizer,
     env_state: State,
+    env_shared: Any,
     obs: Observation,
     episode_stats: EpisodeStats,
     key: jax.Array,
     num_steps: int,
     num_envs: int,
-    ctx: Any,
-) -> tuple[tuple[Any, Observation, EpisodeStats], ppo.Transition, EpisodeStats]:
+) -> tuple[tuple[Any, Any, Observation, EpisodeStats], ppo.Transition, EpisodeStats]:
 
     def _env_step(carry, step_key):
-        env_state, obs, episode_stats = carry
+        env_state, env_shared, obs, episode_stats = carry
 
         # Sample actions from the current policy
         action_key, env_key = jax.random.split(step_key)
@@ -492,9 +505,16 @@ def _collect_rollout(
 
         # Environment step
         keys_step = jax.random.split(env_key, num_envs)
-        next_obs, next_env_state, reward, terminated, truncated, info, pre_reset_obs = (
-            vmap_step(env, keys_step, env_state, policy_output.action, ctx)
-        )
+        (
+            next_obs,
+            next_env_state,
+            next_env_shared,
+            reward,
+            terminated,
+            truncated,
+            info,
+            pre_reset_obs,
+        ) = vmap_step(env, keys_step, env_state, policy_output.action, env_shared)
         # V(s_{t+1}) of the pre-reset obs, for bootstrapping the GAE
         next_value = train_state.apply_fn(
             {"params": train_state.params},
@@ -522,10 +542,11 @@ def _collect_rollout(
             obs=obs,
             info=info,
         )
-        return (next_env_state, next_obs, next_episode_stats), (transition, stats)
+        carry = (next_env_state, next_env_shared, next_obs, next_episode_stats)
+        return carry, (transition, stats)
 
     step_keys = jax.random.split(key, num_steps)
-    carry = (env_state, obs, episode_stats)
+    carry = (env_state, env_shared, obs, episode_stats)
     final_carry, (rollout, cumulative_stats) = jax.lax.scan(_env_step, carry, step_keys)
     return final_carry, rollout, cumulative_stats
 

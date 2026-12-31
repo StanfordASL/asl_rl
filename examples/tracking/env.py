@@ -13,7 +13,7 @@ import numpy as np
 from flax import struct
 from mujoco import mjx
 
-from asl_rl import ENV_AXIS, Environment, Observation
+from asl_rl import DEVICE_AXIS, Environment, Observation
 from asl_rl.extras import math_utils as mu
 from asl_rl.extras.adaptive_sampling import AdaptiveSampler
 from asl_rl.extras.motion import Motion, reanchor
@@ -102,7 +102,6 @@ class TrackingState:
     action_delay: jax.Array
     push_interval_steps: jax.Array
     dr_params: DRParams
-    sampler_failure_ema: jax.Array
 
 
 class TrackingEnv(Environment):
@@ -152,7 +151,7 @@ class TrackingEnv(Environment):
             kernel_decay=cfg.adaptive_kernel_decay,
             uniform_ratio=cfg.adaptive_uniform_ratio,
             ema_alpha=cfg.adaptive_ema_alpha,
-            pool_axis=ENV_AXIS,
+            pool_axis=DEVICE_AXIS,
         )
 
     @property
@@ -162,14 +161,14 @@ class TrackingEnv(Environment):
     def _frame(self, state: TrackingState) -> jax.Array:
         return jnp.minimum(state.start_frame + state.step, self.motion.num_frames - 1)
 
-    def reset(self, key: jax.Array, ctx=None) -> tuple[Observation, TrackingState]:
-        return self._reset(key, self.sampler.init())
+    def init_shared(self) -> jax.Array:
+        # The start-frame sampler's failure statistics, pooled across all envs
+        return self.sampler.init()
 
-    def reset_from(self, key: jax.Array, state: TrackingState, ctx=None):
-        # Carry the start-frame failure statistics into the next episode
-        return self._reset(key, state.sampler_failure_ema)
+    def update_shared(self, shared, state, terminated, truncated) -> jax.Array:
+        return self.sampler.update(shared, self._frame(state), terminated)
 
-    def _reset(self, key: jax.Array, failure_ema: jax.Array):
+    def reset(self, key: jax.Array, shared) -> tuple[Observation, TrackingState]:
         cfg = self.cfg
         frame_key, rsi_key, push_key, dr_key, delay_key, obs_key = jax.random.split(
             key, 6
@@ -179,7 +178,7 @@ class TrackingEnv(Environment):
         model = randomize_model(
             self.mjx_model, dr_params, self.torso_id, self.foot_geom_ids
         )
-        frame = self.sampler.sample(failure_ema, frame_key)
+        frame = self.sampler.sample(shared, frame_key)
         qpos, qvel = reference_state(
             self.motion[frame], cfg, self.soft_lowers, self.soft_uppers, rsi_key
         )
@@ -202,11 +201,10 @@ class TrackingEnv(Environment):
                 jnp.int32
             ),
             dr_params=dr_params,
-            sampler_failure_ema=failure_ema,
         )
         return self._get_obs(state, obs_key), state
 
-    def step(self, key: jax.Array, state: TrackingState, action: jax.Array, ctx=None):
+    def step(self, key: jax.Array, state: TrackingState, action: jax.Array, shared):
         push_key, obs_key = jax.random.split(key)
         model = randomize_model(
             self.mjx_model, state.dr_params, self.torso_id, self.foot_geom_ids
@@ -235,12 +233,6 @@ class TrackingEnv(Environment):
         truncated = (next_state.step >= self.cfg.episode_length) | (
             frame >= self.motion.num_frames - 1
         )
-        next_state = next_state.replace(
-            sampler_failure_ema=self.sampler.update(
-                state.sampler_failure_ema, frame, terminated
-            )
-        )
-
         info = {f"reward/{k}": v for k, v in terms.items()}
         info |= {f"termination/{k}": v.astype(jnp.float32) for k, v in reasons.items()}
         info |= {
@@ -249,10 +241,7 @@ class TrackingEnv(Environment):
                 ref_motion, robot_motion, reanchored_motion
             ).items()
         }
-        info |= {
-            f"sampler/{k}": v
-            for k, v in self.sampler.metrics(next_state.sampler_failure_ema).items()
-        }
+        info |= {f"sampler/{k}": v for k, v in self.sampler.metrics(shared).items()}
         obs = self._get_obs(next_state, obs_key)
         return obs, next_state, reward, terminated, truncated, info
 

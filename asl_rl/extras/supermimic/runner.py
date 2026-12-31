@@ -36,6 +36,7 @@ from asl_rl.utils import replicate_attrs
 class RunnerState(NamedTuple):
     training: TrainingState
     env_state: Any
+    env_shared: Any  # state shared by all envs (see Environment.init_shared)
     obs: Observation
     episode_stats: EpisodeStats
     buffer: ReplayBuffer
@@ -52,6 +53,7 @@ BUFFER_PARTITION_SPECS = ReplayBuffer(
 RUNNER_STATE_PARTITION_SPECS = RunnerState(
     training=P(),
     env_state=P(DEVICE_AXIS),
+    env_shared=P(),
     obs=P(DEVICE_AXIS),
     episode_stats=P(DEVICE_AXIS),
     buffer=BUFFER_PARTITION_SPECS,
@@ -80,7 +82,6 @@ class SuperMimicRunner:
         self.sharded = NamedSharding(self.mesh, P(DEVICE_AXIS))
         self.replicated = NamedSharding(self.mesh, P())
         replicate_attrs(env, self.replicated)
-        self.env_ctx = jax.device_put(env.context(), self.replicated)
 
         def sharded(fn, in_specs, out_specs, donate=()):
             return jax.jit(
@@ -100,14 +101,14 @@ class SuperMimicRunner:
             (P(DEVICE_AXIS), P()),
             (P(DEVICE_AXIS), P(DEVICE_AXIS)),
         )
-        self._jit_collect = sharded(self._collect_warmup, (specs, P()), specs, donate=0)
-        self._jit_update = sharded(self._update_step, (specs, P()), (specs, P()), 0)
+        self._jit_collect = sharded(self._collect_warmup, (specs,), specs, donate=0)
+        self._jit_update = sharded(self._update_step, (specs,), (specs, P()), 0)
 
         # A single env's obs, model state and action, to initialize the networks and
         # the replay buffer
         self.key = jax.random.PRNGKey(cfg.seed)
         self.key, probe_key = jax.random.split(self.key)
-        obs, state = jax.eval_shape(env.reset, probe_key, env.context())
+        obs, state = jax.eval_shape(env.reset, probe_key, env.init_shared())
         model_state = jax.eval_shape(env.model_state, state)
         obs, model_state = jax.tree.map(
             lambda x: jnp.zeros(x.shape, x.dtype), (obs, model_state)
@@ -187,13 +188,13 @@ class SuperMimicRunner:
 
     # Training #
 
-    def _collect(self, runner_state: RunnerState, ctx, key, num_steps: int):
+    def _collect(self, runner_state: RunnerState, key, num_steps: int):
         """Step the envs with the current policy, into the replay buffer"""
         training = runner_state.training
         num_envs = self.cfg.num_envs_per_device
 
         def step(carry, step_key):
-            env_state, obs, episode_stats, buffer = carry
+            env_state, env_shared, obs, episode_stats, buffer = carry
             noise_key, env_key = jax.random.split(step_key)
             norm_obs = training.normalizer.normalize(obs)
             action = training.actor.apply_fn(
@@ -202,14 +203,21 @@ class SuperMimicRunner:
             action += self.cfg.action_noise * jax.random.normal(noise_key, action.shape)
 
             model_state = jax.vmap(self.env.model_state)(env_state)
-            next_obs, next_env_state, reward, terminated, truncated, info, _ = (
-                vmap_step(
-                    self.env,
-                    jax.random.split(env_key, num_envs),
-                    env_state,
-                    action,
-                    ctx,
-                )
+            (
+                next_obs,
+                next_env_state,
+                next_env_shared,
+                reward,
+                terminated,
+                truncated,
+                info,
+                _,
+            ) = vmap_step(
+                self.env,
+                jax.random.split(env_key, num_envs),
+                env_state,
+                action,
+                env_shared,
             )
             done = jnp.logical_or(terminated, truncated)
             buffer = buffer.add(model_state, action, done)
@@ -223,6 +231,7 @@ class SuperMimicRunner:
             )
             carry = (
                 next_env_state,
+                next_env_shared,
                 next_obs,
                 next_episode_stats,
                 buffer,
@@ -231,11 +240,12 @@ class SuperMimicRunner:
 
         carry = (
             runner_state.env_state,
+            runner_state.env_shared,
             runner_state.obs,
             runner_state.episode_stats,
             runner_state.buffer,
         )
-        (env_state, obs, episode_stats, buffer), rollout = jax.lax.scan(
+        (env_state, env_shared, obs, episode_stats, buffer), rollout = jax.lax.scan(
             step, carry, jax.random.split(key, num_steps)
         )
         normalizer = training.normalizer.update(rollout[0])
@@ -247,28 +257,29 @@ class SuperMimicRunner:
         new_state = runner_state._replace(
             training=training._replace(normalizer=normalizer),
             env_state=env_state,
+            env_shared=env_shared,
             obs=obs,
             episode_stats=episode_stats,
             buffer=buffer,
         )
         return new_state, rollout
 
-    def _collect_warmup(self, runner_state: RunnerState, ctx):
+    def _collect_warmup(self, runner_state: RunnerState):
         key, collect_key = jax.random.split(runner_state.key)
         collect_key = jax.random.fold_in(collect_key, jax.lax.axis_index(DEVICE_AXIS))
         runner_state, _ = self._collect(
-            runner_state._replace(key=key), ctx, collect_key, self.cfg.warmup_steps
+            runner_state._replace(key=key), collect_key, self.cfg.warmup_steps
         )
         return runner_state
 
-    def _update_step(self, runner_state: RunnerState, ctx):
+    def _update_step(self, runner_state: RunnerState):
         cfg = self.cfg
         next_key, local_key = jax.random.split(runner_state.key)
         local_key = jax.random.fold_in(local_key, jax.lax.axis_index(DEVICE_AXIS))
         collect_key, wm_key, policy_key = jax.random.split(local_key, 3)
 
         runner_state, rollout = self._collect(
-            runner_state, ctx, collect_key, cfg.steps_per_iteration
+            runner_state, collect_key, cfg.steps_per_iteration
         )
         buffer = runner_state.buffer
         wm_mirrors = None if self.mirrors is None else self.mirrors["world_model"]
@@ -289,7 +300,8 @@ class SuperMimicRunner:
         reset_keys = jax.device_put(
             jax.random.split(reset_key, cfg.num_envs), self.sharded
         )
-        obs, env_state = self._jit_reset(reset_keys, self.env_ctx)
+        env_shared = jax.device_put(self.env.init_shared(), self.replicated)
+        obs, env_state = self._jit_reset(reset_keys, env_shared)
         # Allocated directly in its shards, rather than whole on one device first
         buffer_sharding = jax.tree.map(
             lambda spec: NamedSharding(self.mesh, spec), BUFFER_PARTITION_SPECS
@@ -303,6 +315,7 @@ class SuperMimicRunner:
                 jax.tree.map(jnp.copy, self.training), self.replicated
             ),
             env_state=env_state,
+            env_shared=env_shared,
             obs=obs,
             episode_stats=jax.device_put(
                 EpisodeStats.create(cfg.num_envs), self.sharded
@@ -312,10 +325,10 @@ class SuperMimicRunner:
         )
 
         print(f"Using {cfg.num_devices} device(s), filling the replay buffer...")
-        runner_state = self._jit_collect(runner_state, self.env_ctx)
+        runner_state = self._jit_collect(runner_state)
         print("Compiling training loop...")
         start_compile = time.time()
-        update = self._jit_update.lower(runner_state, self.env_ctx).compile()
+        update = self._jit_update.lower(runner_state).compile()
         print(f"Compilation finished in {time.time() - start_compile:.2f} seconds.")
         print(
             f"\n{'Iteration':<10} | {'Return':<10} | {'Length':<10} | {'WM Loss':<10} | "
@@ -327,7 +340,7 @@ class SuperMimicRunner:
         last = self.current_learning_iteration + num_learning_iterations
         interval_start, iters_since_log = time.time(), 0
         for iteration in range(first, last + 1):
-            runner_state, metrics = update(runner_state, self.env_ctx)
+            runner_state, metrics = update(runner_state)
             iters_since_log += 1
             should_save = cfg.save_interval > 0 and iteration % cfg.save_interval == 0
             if iters_since_log >= cfg.log_interval or iteration == last or should_save:

@@ -285,13 +285,13 @@ class LocomotionEnv(Environment):
 
         return amp_features(amp_pose(obs), amp_pose(next_obs), self.cfg.ctrl_dt)
 
-    def reset(self, key: jax.Array, ctx=None) -> tuple[Observation, LocomotionState]:
+    def reset(self, key: jax.Array, shared=None) -> tuple[Observation, LocomotionState]:
         # Stagger the initial episode phase so that envs don't all time out at once
         key, phase_key = jax.random.split(key)
         step = jax.random.randint(phase_key, (), 0, self.cfg.episode_length)
         return self._reset(key, step)
 
-    def reset_from(self, key: jax.Array, state: LocomotionState, ctx=None):
+    def reset_from(self, key: jax.Array, state: LocomotionState, shared=None):
         return self._reset(key, jnp.array(0, dtype=jnp.int32))
 
     def _reset(self, key: jax.Array, step: jax.Array):
@@ -346,7 +346,9 @@ class LocomotionEnv(Environment):
         state = state.replace(data=data)
         return self._get_obs(state, obs_key), state
 
-    def step(self, key: jax.Array, state: LocomotionState, action: jax.Array, ctx=None):
+    def step(
+        self, key: jax.Array, state: LocomotionState, action: jax.Array, shared=None
+    ):
         cfg = self.cfg
         push_key, cmd_key, obs_key = jax.random.split(key, 3)
         data = push(

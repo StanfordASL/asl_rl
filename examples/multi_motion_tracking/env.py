@@ -15,7 +15,7 @@ import numpy as np
 from flax import struct
 from mujoco import mjx
 
-from asl_rl import ENV_AXIS, Observation
+from asl_rl import DEVICE_AXIS, Observation
 from asl_rl.extras import math_utils as mu
 from asl_rl.extras.adaptive_sampling import AdaptiveSampler
 from asl_rl.extras.motion import Motion, reanchor
@@ -120,7 +120,6 @@ class TrackingState:
     last_act: jax.Array
     push_interval_steps: jax.Array
     dr_params: DRParams
-    sampler_failure_ema: jax.Array
     sensors: jax.Array  # the actor's last history_length sensor frames, oldest first
 
 
@@ -225,7 +224,7 @@ class TrackingEnv(ModelBasedEnvironment):
             uniform_ratio=cfg.adaptive_uniform_ratio,
             ema_alpha=cfg.adaptive_ema_alpha,
             max_ratio=cfg.adaptive_max_ratio,
-            pool_axis=ENV_AXIS,
+            pool_axis=DEVICE_AXIS,
         )
 
     @property
@@ -237,16 +236,20 @@ class TrackingEnv(ModelBasedEnvironment):
             state.start_frame + state.step, self.clip_end[state.start_frame]
         )
 
-    def reset(self, key: jax.Array, ctx=None) -> tuple[Observation, TrackingState]:
-        dr_key, key = jax.random.split(key)
-        return self._reset(
-            key, self.sampler.init(), sample_dr(dr_key, self.cfg, self.nu)
-        )
+    def init_shared(self) -> jax.Array:
+        # The start-frame sampler's failure statistics, pooled across all envs
+        return self.sampler.init()
 
-    def reset_from(self, key: jax.Array, state: TrackingState, ctx=None):
-        # Carry the start-frame failure statistics into the next episode. Each env
-        # keeps its domain randomization, as mjlab's startup events
-        return self._reset(key, state.sampler_failure_ema, state.dr_params)
+    def update_shared(self, shared, state, terminated, truncated) -> jax.Array:
+        return self.sampler.update(shared, self._frame(state), terminated)
+
+    def reset(self, key: jax.Array, shared) -> tuple[Observation, TrackingState]:
+        dr_key, key = jax.random.split(key)
+        return self._reset(key, shared, sample_dr(dr_key, self.cfg, self.nu))
+
+    def reset_from(self, key: jax.Array, state: TrackingState, shared):
+        # Each env keeps its domain randomization, as mjlab's startup events
+        return self._reset(key, shared, state.dr_params)
 
     def _reset(self, key: jax.Array, failure_ema: jax.Array, dr_params: DRParams):
         cfg = self.cfg
@@ -276,7 +279,6 @@ class TrackingEnv(ModelBasedEnvironment):
                 jnp.int32
             ),
             dr_params=dr_params,
-            sampler_failure_ema=failure_ema,
             # The first reading, repeated with fresh noise, as model_start pads
             sensors=jax.vmap(self._sensors, (None, None, None, 0))(
                 data,
@@ -287,7 +289,7 @@ class TrackingEnv(ModelBasedEnvironment):
         )
         return self._state_obs(state), state
 
-    def step(self, key: jax.Array, state: TrackingState, action: jax.Array, ctx=None):
+    def step(self, key: jax.Array, state: TrackingState, action: jax.Array, shared):
         push_key, sensor_key = jax.random.split(key)
         model = randomize_model(
             self.mjx_model, state.dr_params, self.torso_id, self.foot_geom_ids
@@ -326,12 +328,6 @@ class TrackingEnv(ModelBasedEnvironment):
         truncated = (next_state.step >= self.cfg.episode_length) | (
             frame >= self.clip_end[state.start_frame]
         )
-        next_state = next_state.replace(
-            sampler_failure_ema=self.sampler.update(
-                state.sampler_failure_ema, frame, terminated
-            )
-        )
-
         info = {f"reward/{k}": v for k, v in terms.items()}
         info |= {f"termination/{k}": v.astype(jnp.float32) for k, v in reasons.items()}
         info |= {
@@ -340,10 +336,7 @@ class TrackingEnv(ModelBasedEnvironment):
                 ref_motion, robot_motion, reanchored_motion
             ).items()
         }
-        info |= {
-            f"sampler/{k}": v
-            for k, v in self.sampler.metrics(next_state.sampler_failure_ema).items()
-        }
+        info |= {f"sampler/{k}": v for k, v in self.sampler.metrics(shared).items()}
         obs = self._state_obs(next_state)
         return obs, next_state, reward, terminated, truncated, info
 
