@@ -416,9 +416,10 @@ def make_mesh(num_devices: int) -> Mesh:
 def vmap_reset(
     env: Environment, keys: jax.Array, ctx=None
 ) -> tuple[Observation, State]:
-    """Reset a batch of envs (one per key), with float32 observations"""
+    """Reset a batch of environments"""
     vmapped = jax.vmap(env.reset, in_axes=(0, None), axis_name=ENV_AXIS)
     obs, state = vmapped(keys, ctx)
+    # Cast so that learning is in float32 even if the env uses another dtype
     return tree_to_float32(obs), state
 
 
@@ -427,17 +428,14 @@ def vmap_step(
 ) -> tuple[
     Observation, State, jax.Array, jax.Array, jax.Array, dict[str, Any], Observation
 ]:
-    """Step a batch of envs, with float32 observations and rewards. Each env starts a
-    new episode (via reset_from) whenever one ends, so the returned obs is then the
-    first of the next episode; the pre-reset obs is also returned (last), for
-    bootstrapping the value of truncated episodes"""
+    """Step a batch of environments, with auto-reset"""
 
+    # Auto-resetting step method
     def step(key, state, action, ctx):
         reset_key, step_key = jax.random.split(key)
         step_obs, step_state, reward, terminated, truncated, info = env.step(
             step_key, state, action, ctx
         )
-        # Reset whenever the episode ends, for either reason
         done = jnp.logical_or(terminated, truncated)
         reset_obs, reset_state = env.reset_from(reset_key, step_state, ctx)
 
@@ -446,16 +444,20 @@ def vmap_step(
                 return step_v.where(done, reset_v)
             return jnp.where(done, reset_v, step_v)
 
+        # Select reset obs/state if done == True
         next_obs = jax.tree.map(where_done, reset_obs, step_obs, is_leaf=_has_where)
         next_state = jax.tree.map(
             where_done, reset_state, step_state, is_leaf=_has_where
         )
+        # Note: we also return the pre-reset observation at the end so
+        # that we can bootstrap the value of truncated episodes
         return next_obs, next_state, reward, terminated, truncated, info, step_obs
 
     vmapped = jax.vmap(step, in_axes=(0, 0, 0, None), axis_name=ENV_AXIS)
     obs, state, reward, terminated, truncated, info, pre_reset_obs = vmapped(
         keys, state, action, ctx
     )
+    # Cast so that learning is in float32 even if the env uses another dtype
     obs, reward, pre_reset_obs = tree_to_float32((obs, reward, pre_reset_obs))
     return obs, state, reward, terminated, truncated, info, pre_reset_obs
 
