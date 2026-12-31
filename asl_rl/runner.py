@@ -225,11 +225,13 @@ class OnPolicyRunner:
             mirrors=self.mirrors,
         )
         all_metrics = episode_metrics(
-            rollout.reward,
             jnp.logical_or(rollout.terminated, rollout.truncated),
             cumulative_stats,
-            rollout.info,
-            {"action_std": jnp.mean(rollout.policy_output.std)}
+            {
+                "mean_reward": rollout.reward,
+                "action_std": rollout.policy_output.std,
+            }
+            | rollout.info
             | update_metrics
             | reward_metrics,
         )
@@ -449,26 +451,20 @@ def vmap_step(
 
 
 def episode_metrics(
-    reward: jax.Array,
-    done: jax.Array,
-    stats: EpisodeStats,
-    info: dict[str, jax.Array],
-    extra: dict[str, jax.Array],
+    done: jax.Array, stats: EpisodeStats, metrics: dict[str, jax.Array]
 ) -> dict[str, jax.Array]:
     """An iteration's metrics, averaged across devices: the mean return and length of
-    the episodes that ended (`stats` at each step, including it), the mean reward,
-    the env's info, and `extra` (e.g. the update's metrics)"""
-    metrics = {
+    the episodes that ended (`stats` at each step, including it), plus the mean of
+    each of `metrics` (e.g. the reward, the env's info and the update's metrics)"""
+    episode = {
         "num_completed_episodes": jnp.sum(done),
         "episode_return_sum": jnp.sum(stats.episode_return, where=done),
         "episode_length_sum": jnp.sum(stats.episode_length, where=done),
-        "mean_reward": jnp.mean(reward),
-        **extra,
     }
-    overlap = metrics.keys() & info.keys()
+    overlap = episode.keys() & metrics.keys()
     if overlap:
-        raise ValueError(f"Env info keys {overlap} conflict with built-in metrics")
-    metrics |= {k: jnp.mean(v) for k, v in info.items()}
+        raise ValueError(f"Metric keys {overlap} conflict with episode metrics")
+    metrics = episode | {k: jnp.mean(v) for k, v in metrics.items()}
 
     # One all-reduce for every metric (with shared float32 dtype)
     metrics = {k: v.astype(jnp.float32) for k, v in metrics.items()}

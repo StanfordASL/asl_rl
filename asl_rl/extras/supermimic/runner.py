@@ -281,7 +281,9 @@ class SuperMimicRunner:
         )
         _, reward, done, stats, info = rollout
         metrics = episode_metrics(
-            reward, done, stats, info, wm_metrics | policy_metrics
+            done,
+            stats,
+            {"mean_reward": reward} | info | wm_metrics | policy_metrics,
         )
         return runner_state._replace(training=training, key=next_key), metrics
 
