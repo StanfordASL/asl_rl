@@ -70,7 +70,13 @@ class SuperMimicRunner:
         self.log_dir = str(log_dir)
         self.logger = logger
 
-        devices = jax.local_devices()[: cfg.num_devices]
+        devices = jax.local_devices()
+        if cfg.num_devices > len(devices):
+            raise ValueError(
+                f"Requested {cfg.num_devices} devices, but JAX only sees "
+                f"{len(devices)} local device(s)"
+            )
+        devices = devices[: cfg.num_devices]
         self.mesh = Mesh(np.array(devices), (DEVICE_AXIS,))
         self.sharded = NamedSharding(self.mesh, P(DEVICE_AXIS))
         self.replicated = NamedSharding(self.mesh, P())
@@ -255,6 +261,7 @@ class SuperMimicRunner:
 
     def _collect_warmup(self, runner_state: RunnerState, ctx):
         key, collect_key = jax.random.split(runner_state.key)
+        collect_key = jax.random.fold_in(collect_key, jax.lax.axis_index(DEVICE_AXIS))
         runner_state, _ = self._collect(
             runner_state._replace(key=key), ctx, collect_key, self.cfg.warmup_steps
         )
@@ -289,10 +296,14 @@ class SuperMimicRunner:
             jax.random.split(reset_key, cfg.num_envs), self.sharded
         )
         obs, env_state = self._jit_reset(reset_keys, self.env_ctx)
-        buffer = ReplayBuffer.create(cfg.buffer_size, cfg.num_envs, *self.templates)
+        # Allocated directly in its shards, rather than whole on one device first
         buffer_sharding = jax.tree.map(
             lambda spec: NamedSharding(self.mesh, spec), BUFFER_PARTITION_SPECS
         )
+        buffer = jax.jit(
+            lambda: ReplayBuffer.create(cfg.buffer_size, cfg.num_envs, *self.templates),
+            out_shardings=buffer_sharding,
+        )()
         runner_state = RunnerState(
             training=jax.device_put(
                 jax.tree.map(jnp.copy, self.training), self.replicated
@@ -302,7 +313,7 @@ class SuperMimicRunner:
             episode_stats=jax.device_put(
                 EpisodeStats.create(cfg.num_envs), self.sharded
             ),
-            buffer=jax.device_put(buffer, buffer_sharding),
+            buffer=buffer,
             key=jax.device_put(train_key, self.replicated),
         )
 
