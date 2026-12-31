@@ -13,6 +13,7 @@ import jax.numpy as jnp
 import optax
 from flax.training.train_state import TrainState
 
+from asl_rl import symmetry
 from asl_rl.env import DEVICE_AXIS, Observation
 from asl_rl.learned_reward import LearnedReward
 from asl_rl.normalizer import Normalizer
@@ -51,16 +52,22 @@ class AMPState(NamedTuple):
     @classmethod
     def create(cls, amp: "AMP", key: jax.Array) -> "AMPState":
         demos = amp.demos
-        train_state = TrainState.create(
-            apply_fn=amp.discriminator.apply,
-            params=amp.discriminator.init(key, demos[0])["params"],
-            tx=optax.chain(
-                optax.clip_by_global_norm(amp.cfg.max_grad_norm),
-                optax.adam(amp.cfg.learning_rate),
-            ),
+        params = amp.discriminator.init(key, demos[0])["params"]
+        tx = optax.chain(
+            optax.clip_by_global_norm(amp.cfg.max_grad_norm),
+            optax.adam(amp.cfg.learning_rate),
         )
         normalizer = Normalizer.create(demos[0]).replace(
             mean=jnp.mean(demos, axis=0), var=jnp.var(demos, axis=0)
+        )
+        if amp.mirror is not None:
+            # A mirrored transition gets the same score (see asl_rl/symmetry.py)
+            mirrors = (amp.mirror, symmetry.Mirror.identity(1))
+            params = symmetry.tie(params, mirrors, init=True)
+            tx = optax.chain(symmetry.tie_updates(mirrors), tx)
+            normalizer = symmetry.symmetrize_normalizer(normalizer, amp.mirror)
+        train_state = TrainState.create(
+            apply_fn=amp.discriminator.apply, params=params, tx=tx
         )
         return cls(train_state=train_state, normalizer=normalizer)
 
@@ -78,6 +85,10 @@ class AMP(LearnedReward):
     observation_fn: Callable[[Observation, Observation], jax.Array]
     """Maps one env's (obs, next_obs) to its AMP observation, with the same features as
     the demos. Usually from the critic obs, which has no noise"""
+    mirror: symmetry.Mirror | None = None
+    """The left-right Mirror of the AMP observations. If given, the discriminator is
+    exactly symmetric, so the demos don't need to be mirror-augmented (an MLP
+    discriminator with even hidden widths)"""
 
     def __post_init__(self):
         self.demos = jnp.asarray(self.demos, jnp.float32)

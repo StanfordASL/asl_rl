@@ -241,8 +241,10 @@ class LocomotionEnv(Environment):
         mujoco.mj_forward(model, data)
         hinges = np.flatnonzero(model.jnt_type == mujoco.mjtJoint.mjJNT_HINGE)
         self.joint_mirror = joint_mirror(data.xanchor[hinges], data.xaxis[hinges])
-        # What the AMP discriminator sees of a pose: projected gravity, joint pos
-        self.amp_pose_mirror = Mirror.concat(VECTOR, self.joint_mirror)
+        # Of what the AMP discriminator sees (amp_features): a pose (projected gravity,
+        # joint pos) and its velocity
+        amp_pose_mirror = Mirror.concat(VECTOR, self.joint_mirror)
+        self.amp_mirror = Mirror.concat(amp_pose_mirror, amp_pose_mirror)
 
     @property
     def action_dim(self) -> int:

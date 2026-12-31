@@ -88,6 +88,8 @@ def main():
             ),
             demos=load_demos(args.motion_dir, args.metadata, env),
             observation_fn=env.amp_observation,
+            # Human walking is not perfectly symmetric, but the policy should be
+            mirror=env.amp_mirror,
         )
 
     # We'll use wandb for this example, as training takes a while

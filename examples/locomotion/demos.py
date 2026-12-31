@@ -32,8 +32,8 @@ CLIPS = {
 
 def select_clips(metadata: str | Path, seed: int = 0) -> list[str]:
     """Neutral-style basic locomotion clips, at random from those whose content name
-    matches each pattern. Mirrored clips are left out, since load_demos mirrors
-    every clip"""
+    matches each pattern. Mirrored clips are left out, since the discriminator is
+    symmetric"""
     with open(metadata, newline="") as f:
         rows = [
             row
@@ -57,7 +57,7 @@ def select_clips(metadata: str | Path, seed: int = 0) -> list[str]:
 def load_demos(
     motion_dir: str | Path, metadata: str | Path, env: LocomotionEnv
 ) -> jax.Array:
-    """AMP features for every transition in the clips, and their mirror images"""
+    """AMP features for every transition in the clips"""
     # TODO: consider adding a load_qpos function to motion.py and reusing it here
     vmap_features = jax.vmap(amp_features, in_axes=(0, 0, None))
     demos = []
@@ -74,10 +74,7 @@ def load_demos(
         joint_pos = q[:, [7 + joint_names.index(n) for n in env.joint_names]]
         amp_poses = jnp.concatenate([gravity, joint_pos - env.default_pose], axis=1)
 
-        # Human walking is not perfectly symmetric, but the policy should be
-        mirrored_poses = env.amp_pose_mirror(amp_poses)
-        for poses in (amp_poses, mirrored_poses):
-            demos.append(vmap_features(poses[:-1], poses[1:], env.cfg.ctrl_dt))
+        demos.append(vmap_features(amp_poses[:-1], amp_poses[1:], env.cfg.ctrl_dt))
     return jnp.concatenate(demos).astype(jnp.float32)
 
 
