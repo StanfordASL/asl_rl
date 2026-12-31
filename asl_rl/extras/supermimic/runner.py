@@ -1,3 +1,4 @@
+import functools
 import os
 import pickle
 import time
@@ -10,11 +11,11 @@ import numpy as np
 import optax
 from flax import serialization
 from flax.training.train_state import TrainState
-from jax.sharding import Mesh, NamedSharding
+from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 
 from asl_rl import symmetry
-from asl_rl.env import DEVICE_AXIS, ENV_AXIS, Observation, State, step_with_autoreset
+from asl_rl.env import DEVICE_AXIS, Observation
 from asl_rl.extras.supermimic import algorithm
 from asl_rl.extras.supermimic.algorithm import TrainingState
 from asl_rl.extras.supermimic.config import SuperMimicConfig
@@ -23,8 +24,14 @@ from asl_rl.extras.supermimic.replay_buffer import ReplayBuffer
 from asl_rl.extras.supermimic.world_model import WorldModel
 from asl_rl.model import MLP
 from asl_rl.normalizer import Normalizer
-from asl_rl.runner import EpisodeStats
-from asl_rl.utils import replicate_attrs, tree_to_float32
+from asl_rl.runner import (
+    EpisodeStats,
+    episode_metrics,
+    make_mesh,
+    vmap_reset,
+    vmap_step,
+)
+from asl_rl.utils import replicate_attrs
 
 
 class RunnerState(NamedTuple):
@@ -70,14 +77,7 @@ class SuperMimicRunner:
         self.log_dir = str(log_dir)
         self.logger = logger
 
-        devices = jax.local_devices()
-        if cfg.num_devices > len(devices):
-            raise ValueError(
-                f"Requested {cfg.num_devices} devices, but JAX only sees "
-                f"{len(devices)} local device(s)"
-            )
-        devices = devices[: cfg.num_devices]
-        self.mesh = Mesh(np.array(devices), (DEVICE_AXIS,))
+        self.mesh = make_mesh(cfg.num_devices)
         self.sharded = NamedSharding(self.mesh, P(DEVICE_AXIS))
         self.replicated = NamedSharding(self.mesh, P())
         replicate_attrs(env, self.replicated)
@@ -97,7 +97,9 @@ class SuperMimicRunner:
 
         specs = RUNNER_STATE_PARTITION_SPECS
         self._jit_reset = sharded(
-            self._reset, (P(DEVICE_AXIS), P()), (P(DEVICE_AXIS), P(DEVICE_AXIS))
+            functools.partial(vmap_reset, env),
+            (P(DEVICE_AXIS), P()),
+            (P(DEVICE_AXIS), P(DEVICE_AXIS)),
         )
         self._jit_collect = sharded(self._collect_warmup, (specs, P()), specs, donate=0)
         self._jit_update = sharded(self._update_step, (specs, P()), (specs, P()), 0)
@@ -184,18 +186,6 @@ class SuperMimicRunner:
 
     # Vectorized env #
 
-    def _reset(self, keys: jax.Array, ctx=None) -> tuple[Observation, State]:
-        obs, state = jax.vmap(self.env.reset, in_axes=(0, None), axis_name=ENV_AXIS)(
-            keys, ctx
-        )
-        return tree_to_float32(obs), state
-
-    def _env_step(self, keys, state, action, ctx):
-        def step(key, state, action):
-            return step_with_autoreset(self.env, key, state, action, ctx)
-
-        return jax.vmap(step, axis_name=ENV_AXIS)(keys, state, action)
-
     # Training #
 
     def _collect(self, runner_state: RunnerState, ctx, key, num_steps: int):
@@ -214,8 +204,12 @@ class SuperMimicRunner:
 
             model_state = jax.vmap(self.env.model_state)(env_state)
             next_obs, next_env_state, reward, terminated, truncated, info, _ = (
-                self._env_step(
-                    jax.random.split(env_key, num_envs), env_state, action, ctx
+                vmap_step(
+                    self.env,
+                    jax.random.split(env_key, num_envs),
+                    env_state,
+                    action,
+                    ctx,
                 )
             )
             done = jnp.logical_or(terminated, truncated)
@@ -230,7 +224,7 @@ class SuperMimicRunner:
             )
             carry = (
                 next_env_state,
-                tree_to_float32(next_obs),
+                next_obs,
                 next_episode_stats,
                 buffer,
             )
@@ -285,7 +279,10 @@ class SuperMimicRunner:
         training, policy_metrics = algorithm.update_policy(
             training, buffer, policy_key, self.env, self.world_model, cfg
         )
-        metrics = _metrics(rollout, wm_metrics | policy_metrics)
+        _, reward, done, stats, info = rollout
+        metrics = episode_metrics(
+            reward, done, stats, info, wm_metrics | policy_metrics
+        )
         return runner_state._replace(training=training, key=next_key), metrics
 
     # Main loop #
@@ -396,27 +393,6 @@ class SuperMimicRunner:
         self.current_learning_iteration = save_dict["iter"]
         self.key = jax.random.fold_in(self.key, self.current_learning_iteration)
         print(f"Loaded checkpoint from {path} (iteration {save_dict['iter']})")
-
-
-def _metrics(rollout, update_metrics: dict[str, jax.Array]) -> dict[str, jax.Array]:
-    """Training metrics for one iteration, averaged across devices (as the PPO
-    runner's, which takes a PPO rollout)"""
-    _, reward, done, stats, info = rollout
-    metrics = {
-        "num_completed_episodes": jnp.sum(done),
-        "episode_return_sum": jnp.sum(stats.episode_return, where=done),
-        "episode_length_sum": jnp.sum(stats.episode_length, where=done),
-        "mean_reward": jnp.mean(reward),
-        **update_metrics,
-    }
-    metrics |= {k: jnp.mean(v) for k, v in info.items()}
-    metrics = {k: v.astype(jnp.float32) for k, v in metrics.items()}
-    metrics = jax.lax.pmean(metrics, DEVICE_AXIS)
-    num_episodes = jnp.maximum(metrics["num_completed_episodes"], 1e-6)
-    metrics["mean_episode_return"] = metrics.pop("episode_return_sum") / num_episodes
-    metrics["mean_episode_length"] = metrics.pop("episode_length_sum") / num_episodes
-    metrics["num_completed_episodes"] *= jax.lax.axis_size(DEVICE_AXIS)
-    return metrics
 
 
 def skip_nonfinite(tx: optax.GradientTransformation) -> optax.GradientTransformation:

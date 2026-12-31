@@ -1,3 +1,4 @@
+import functools
 import os
 import pickle
 import time
@@ -80,14 +81,7 @@ class OnPolicyRunner:
         self.learned_reward = learned_reward
 
         # Set up sharding (even applies for a single device)
-        available_devices = jax.local_devices()
-        if self.cfg.num_devices > len(available_devices):
-            raise ValueError(
-                f"Requested {self.cfg.num_devices} devices, but JAX only sees "
-                f"{len(available_devices)} local device(s)"
-            )
-        devices = available_devices[: self.cfg.num_devices]
-        mesh = Mesh(np.array(devices), (DEVICE_AXIS,))
+        mesh = make_mesh(self.cfg.num_devices)
         self.sharded = NamedSharding(mesh, P(DEVICE_AXIS))
         self.replicated = NamedSharding(mesh, P())
 
@@ -102,7 +96,7 @@ class OnPolicyRunner:
         # Jitted + sharded reset and step functions
         self._jit_reset = jax.jit(
             jax.shard_map(
-                self._vectorized_reset,
+                functools.partial(vmap_reset, env),
                 mesh=mesh,
                 in_specs=(P(DEVICE_AXIS), P()),
                 out_specs=P(DEVICE_AXIS),
@@ -186,26 +180,6 @@ class OnPolicyRunner:
             "critic": critic.to_dict() if type(critic) is MLP else None,
         }
 
-    def _vectorized_reset(self, keys: jax.Array, ctx=None) -> tuple[Observation, State]:
-        vmap_reset = jax.vmap(self.env.reset, in_axes=(0, None), axis_name=ENV_AXIS)
-        obs, state = vmap_reset(keys, ctx)
-        return tree_to_float32(obs), state
-
-    def _vectorized_step(
-        self, keys: jax.Array, state: State, action: jax.Array, ctx=None
-    ) -> tuple[
-        Observation, State, jax.Array, jax.Array, jax.Array, dict[str, Any], Observation
-    ]:
-        def step(key, state, action, ctx):
-            return step_with_autoreset(self.env, key, state, action, ctx)
-
-        vmap_step = jax.vmap(step, in_axes=(0, 0, 0, None), axis_name=ENV_AXIS)
-        obs, state, reward, terminated, truncated, info, pre_reset_obs = vmap_step(
-            keys, state, action, ctx
-        )
-        obs, reward, pre_reset_obs = tree_to_float32((obs, reward, pre_reset_obs))
-        return obs, state, reward, terminated, truncated, info, pre_reset_obs
-
     def _update_step(self, runner_state: RunnerState, ctx):
         next_key, local_key = jax.random.split(runner_state.key)
         # Maintain randomness across devices even though the key is replicated
@@ -215,7 +189,7 @@ class OnPolicyRunner:
         # Collect rollout trajectory
         (next_env_state, next_obs, next_episode_stats), rollout, cumulative_stats = (
             _collect_rollout(
-                self._vectorized_step,
+                functools.partial(vmap_step, self.env),
                 runner_state.train_state,
                 runner_state.normalizer,
                 runner_state.env_state,
@@ -250,8 +224,14 @@ class OnPolicyRunner:
             self.cfg,
             mirrors=self.mirrors,
         )
-        all_metrics = _compute_metrics(
-            rollout, cumulative_stats, update_metrics | reward_metrics
+        all_metrics = episode_metrics(
+            rollout.reward,
+            jnp.logical_or(rollout.terminated, rollout.truncated),
+            cumulative_stats,
+            rollout.info,
+            {"action_std": jnp.mean(rollout.policy_output.std)}
+            | update_metrics
+            | reward_metrics,
         )
 
         next_runner_state = RunnerState(
@@ -426,6 +406,86 @@ class OnPolicyRunner:
         )
 
 
+# Shared with other runners (e.g. asl_rl/extras/supermimic) #
+
+
+def make_mesh(num_devices: int) -> Mesh:
+    """A mesh over the first num_devices local devices, along DEVICE_AXIS"""
+    devices = jax.local_devices()
+    if num_devices > len(devices):
+        raise ValueError(
+            f"Requested {num_devices} devices, but JAX only sees "
+            f"{len(devices)} local device(s)"
+        )
+    return Mesh(np.array(devices[:num_devices]), (DEVICE_AXIS,))
+
+
+def vmap_reset(
+    env: Environment, keys: jax.Array, ctx=None
+) -> tuple[Observation, State]:
+    """Reset a batch of envs (one per key), with float32 observations"""
+    vmapped = jax.vmap(env.reset, in_axes=(0, None), axis_name=ENV_AXIS)
+    obs, state = vmapped(keys, ctx)
+    return tree_to_float32(obs), state
+
+
+def vmap_step(
+    env: Environment, keys: jax.Array, state: State, action: jax.Array, ctx=None
+) -> tuple[
+    Observation, State, jax.Array, jax.Array, jax.Array, dict[str, Any], Observation
+]:
+    """Step a batch of envs, resetting those that are done (see step_with_autoreset),
+    with float32 observations and rewards"""
+
+    def step(key, state, action, ctx):
+        return step_with_autoreset(env, key, state, action, ctx)
+
+    vmapped = jax.vmap(step, in_axes=(0, 0, 0, None), axis_name=ENV_AXIS)
+    obs, state, reward, terminated, truncated, info, pre_reset_obs = vmapped(
+        keys, state, action, ctx
+    )
+    obs, reward, pre_reset_obs = tree_to_float32((obs, reward, pre_reset_obs))
+    return obs, state, reward, terminated, truncated, info, pre_reset_obs
+
+
+def episode_metrics(
+    reward: jax.Array,
+    done: jax.Array,
+    stats: EpisodeStats,
+    info: dict[str, jax.Array],
+    extra: dict[str, jax.Array],
+) -> dict[str, jax.Array]:
+    """An iteration's metrics, averaged across devices: the mean return and length of
+    the episodes that ended (`stats` at each step, including it), the mean reward,
+    the env's info, and `extra` (e.g. the update's metrics)"""
+    metrics = {
+        "num_completed_episodes": jnp.sum(done),
+        "episode_return_sum": jnp.sum(stats.episode_return, where=done),
+        "episode_length_sum": jnp.sum(stats.episode_length, where=done),
+        "mean_reward": jnp.mean(reward),
+        **extra,
+    }
+    overlap = metrics.keys() & info.keys()
+    if overlap:
+        raise ValueError(f"Env info keys {overlap} conflict with built-in metrics")
+    metrics |= {k: jnp.mean(v) for k, v in info.items()}
+
+    # One all-reduce for every metric (with shared float32 dtype)
+    metrics = {k: v.astype(jnp.float32) for k, v in metrics.items()}
+    metrics = jax.lax.pmean(metrics, DEVICE_AXIS)
+
+    # Avoid division by 0 when there are no completed episodes
+    num_episodes = jnp.maximum(metrics["num_completed_episodes"], 1e-6)
+    metrics["mean_episode_return"] = metrics.pop("episode_return_sum") / num_episodes
+    metrics["mean_episode_length"] = metrics.pop("episode_length_sum") / num_episodes
+    # "Undo" the pmean by multiplying back the number of devices
+    metrics["num_completed_episodes"] *= jax.lax.axis_size(DEVICE_AXIS)
+    return metrics
+
+
+# Helpers #
+
+
 def _collect_rollout(
     step_fn: Any,  # vectorized, auto-resetting env step
     train_state: TrainState,
@@ -484,39 +544,6 @@ def _collect_rollout(
     carry = (env_state, obs, episode_stats)
     final_carry, (rollout, cumulative_stats) = jax.lax.scan(_env_step, carry, step_keys)
     return final_carry, rollout, cumulative_stats
-
-
-def _compute_metrics(
-    rollout: ppo.Transition,
-    cumulative_stats: EpisodeStats,
-    update_metrics: dict[str, jax.Array],
-) -> dict[str, jax.Array]:
-    """Training metrics for one iteration, averaged across devices."""
-    done = jnp.logical_or(rollout.terminated, rollout.truncated)
-    metrics = {
-        "num_completed_episodes": jnp.sum(done),
-        "episode_return_sum": jnp.sum(cumulative_stats.episode_return, where=done),
-        "episode_length_sum": jnp.sum(cumulative_stats.episode_length, where=done),
-        "mean_reward": jnp.mean(rollout.reward),
-        "action_std": jnp.mean(rollout.policy_output.std),
-        **update_metrics,
-    }
-    overlap = metrics.keys() & rollout.info.keys()
-    if overlap:
-        raise ValueError(f"Env info keys {overlap} conflict with built-in metrics")
-    metrics |= {k: jnp.mean(v) for k, v in rollout.info.items()}
-
-    # One all-reduce for every metric (with shared float32 dtype)
-    metrics = {k: v.astype(jnp.float32) for k, v in metrics.items()}
-    metrics = jax.lax.pmean(metrics, DEVICE_AXIS)
-
-    # Avoid division by 0 when there are no completed episodes
-    num_episodes = jnp.maximum(metrics["num_completed_episodes"], 1e-6)
-    metrics["mean_episode_return"] = metrics.pop("episode_return_sum") / num_episodes
-    metrics["mean_episode_length"] = metrics.pop("episode_length_sum") / num_episodes
-    # "Undo" the pmean by multiplying back the number of devices
-    metrics["num_completed_episodes"] *= jax.lax.axis_size(DEVICE_AXIS)
-    return metrics
 
 
 def _check_actor_critic_shapes(
