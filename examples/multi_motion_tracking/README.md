@@ -87,7 +87,7 @@ With this many clips, the failure-driven sampling put about 9% of all episodes i
 | With the cap | 5.0 | 0.947 | 2.0 cm | 6.3, 2.4 cm |
 | Without the cap | 7.0 | 0.931 | 2.3 cm | 8.3, 2.6 cm |
 
-(With pushes: random base velocity changes of up to 0.5 m/s every 1 to 3 s.)
+(With pushes: random base velocity changes of up to 0.5 m/s every 1 to 3 s, applied by the evaluation, as the env has none.)
 
 **Muon on all layers, a learning rate decay and shorter episodes.** Three changes, each a few lines, then made training both faster and more precise:
 - **Muon on every weight matrix** (the input and output layers, and the critic, too), rather than only the hidden layers of the actor and world model: fewer failures from the middle of training on, and lower tracking errors
@@ -146,6 +146,6 @@ python examples/multi_motion_tracking/play.py --motion-file <YOUR_FRAX_DIRECTORY
 ```
 
 A few notes:
-- Random pushes are off by default, as the world model can't predict them. Training with pushes (and leaving the pushed transitions out of the world model's training) didn't make a noticeable difference
+- The env has no random pushes, as the world model can't predict them. Training with pushes (and leaving the pushed transitions out of the world model's training) didn't make a noticeable difference
 - The policy is deterministic (with a little action noise when collecting data), and the checkpointed policy is an exponential moving average of the trained one. Checkpoints load with `load_policy` as usual
 - See also the fast follow-ups to SuperMimic, [XMimic](https://github.com/nico-bohlinger/xmimic) and [MimicNow](https://github.com/wangyenjen/MimicNow), which this implementation borrows from

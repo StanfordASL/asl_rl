@@ -90,10 +90,7 @@ class TrackingConfig:
     adaptive_ema_alpha: float = 0.001
     adaptive_max_ratio: float = 100.0
 
-    # Pushes and domain randomization. Random pushes are off by default, as the world
-    # model can't predict them (try (0.5, 0.5, 0.2, 0.52, 0.52, 0.78) for evaluation)
-    push_interval_range: tuple[float, float] = (1.0, 3.0)
-    push_velocity: tuple[float, ...] = (0.0,) * 6
+    # Domain randomization. No random pushes, as the world model can't predict them
     dr_com_offset_half: tuple[float, float, float] = (0.025, 0.05, 0.05)
     dr_foot_friction_range: tuple[float, float] = (0.3, 1.2)
     dr_encoder_bias_range: tuple[float, float] = (-0.01, 0.01)
@@ -118,7 +115,6 @@ class TrackingState:
     start_frame: jax.Array
     step: jax.Array
     last_act: jax.Array
-    push_interval_steps: jax.Array
     dr_params: DRParams
     sensors: jax.Array  # the actor's last history_length sensor frames, oldest first
 
@@ -246,7 +242,7 @@ class TrackingEnv(ModelBasedEnvironment):
 
     def reset(self, key: jax.Array, shared) -> tuple[Observation, TrackingState]:
         cfg = self.cfg
-        dr_key, frame_key, rsi_key, push_key, sensor_key = jax.random.split(key, 5)
+        dr_key, frame_key, rsi_key, sensor_key = jax.random.split(key, 4)
 
         # NOTE: SuperMimic keeps each env's domain randomization for its lifetime
         # (mjlab's startup events). Resampling it every episode did as well
@@ -262,19 +258,11 @@ class TrackingEnv(ModelBasedEnvironment):
         data = self.data_template.replace(qpos=qpos, qvel=qvel, ctrl=qpos[7:])
         data = mjx.forward(model, data)
 
-        push_interval = jax.random.uniform(
-            push_key,
-            minval=cfg.push_interval_range[0],
-            maxval=cfg.push_interval_range[1],
-        )
         state = TrackingState(
             data=data,
             start_frame=frame,
             step=jnp.array(0, dtype=jnp.int32),
             last_act=jnp.zeros(self.nu),
-            push_interval_steps=jnp.round(push_interval / cfg.ctrl_dt).astype(
-                jnp.int32
-            ),
             dr_params=dr_params,
             # The first reading, repeated with fresh noise, as model_start pads
             sensors=jax.vmap(self._sensors, (None, None, None, 0))(
@@ -287,19 +275,11 @@ class TrackingEnv(ModelBasedEnvironment):
         return self._state_obs(state), state
 
     def step(self, key: jax.Array, state: TrackingState, action: jax.Array, shared):
-        push_key, sensor_key = jax.random.split(key)
         model = randomize_model(
             self.mjx_model, state.dr_params, self.torso_id, self.foot_geom_ids
         )
-        data = push(
-            state.data,
-            state.step,
-            state.push_interval_steps,
-            push_key,
-            self.cfg.push_velocity,
-        )
-        data = self._sim_step(model, data, state, action)
-        sensors = self._sensors(data, action, state.dr_params.encoder_bias, sensor_key)
+        data = self._sim_step(model, state, action)
+        sensors = self._sensors(data, action, state.dr_params.encoder_bias, key)
         next_state = state.replace(
             data=data,
             step=state.step + 1,
@@ -337,7 +317,7 @@ class TrackingEnv(ModelBasedEnvironment):
         obs = self._state_obs(next_state)
         return obs, next_state, reward, terminated, truncated, info
 
-    def _sim_step(self, model, data, state: TrackingState, action) -> mjx.Data:
+    def _sim_step(self, model, state: TrackingState, action) -> mjx.Data:
         # No actuation delay: the world model would also need the previous action
         ctrl = (
             self.default_pose
@@ -348,7 +328,7 @@ class TrackingEnv(ModelBasedEnvironment):
         def substep(d, _):
             return mjx.step(model, d.replace(ctrl=ctrl)), None
 
-        data, _ = jax.lax.scan(substep, data, length=self.n_substeps)
+        data, _ = jax.lax.scan(substep, state.data, length=self.n_substeps)
         return mjx.forward(model, data)  # refresh xpos, sensors, ... for the obs
 
     # Model-based training (see asl_rl/extras/supermimic) #
@@ -790,14 +770,6 @@ def randomize_model(
         dr_params.foot_friction
     )
     return model.tree_replace({"body_ipos": body_ipos, "geom_friction": geom_friction})
-
-
-def push(data: mjx.Data, step, interval, key: jax.Array, velocity) -> mjx.Data:
-    """Random base velocity kick every ``interval`` steps."""
-    limit = jnp.array(velocity)
-    kick = jax.random.uniform(key, (6,), minval=-limit, maxval=limit)
-    apply = jnp.mod(step + 1, interval) == 0
-    return data.replace(qvel=data.qvel.at[:6].add(jnp.where(apply, kick, 0.0)))
 
 
 def soft_joint_limits(m: mujoco.MjModel, factor: float) -> tuple[jax.Array, jax.Array]:
