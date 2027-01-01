@@ -35,9 +35,10 @@ class AdaptiveSampler:
     """Share of uniform sampling. 1.0 = fully uniform, 0.0 = fully failure-driven"""
     ema_alpha: float = struct.field(pytree_node=False)
     """EMA smoothing factor for failure rate updates over time"""
-    max_ratio: float = struct.field(pytree_node=False, default=float("inf"))
-    """Cap on a bin's failure-driven probability, as a multiple of uniform, so that a
-    few hard bins don't take all of the failure-driven starts"""
+    max_share: float = struct.field(pytree_node=False, default=1.0)
+    """Cap on a bin's share of the failure-driven starts, so that a few hard bins
+    don't take all of them. A share rather than a multiple of uniform, so that the
+    hardest bins get as much practice however many clips there are"""
 
     @classmethod
     def create(
@@ -94,7 +95,7 @@ class AdaptiveSampler:
         uniform = self.uniform()
         adaptive = jnp.where(total > 0.0, smoothed / jnp.maximum(total, 1e-12), uniform)
         # The share above the cap goes to uniform sampling
-        capped = jnp.minimum(adaptive, self.max_ratio * uniform)
+        capped = jnp.minimum(adaptive, self.max_share)
         adaptive = capped + (1.0 - capped.sum()) * uniform
         return (1.0 - self.uniform_ratio) * adaptive + self.uniform_ratio * uniform
 

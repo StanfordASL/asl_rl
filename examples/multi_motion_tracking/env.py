@@ -88,7 +88,7 @@ class TrackingConfig:
     adaptive_kernel_size: int = 3
     adaptive_kernel_decay: float = 0.8
     adaptive_ema_alpha: float = 0.001
-    adaptive_max_ratio: float = 100.0
+    adaptive_max_share: float = 0.001
 
     # Domain randomization. No random pushes, as the world model can't predict them
     dr_com_offset_half: tuple[float, float, float] = (0.025, 0.05, 0.05)
@@ -224,7 +224,7 @@ class TrackingEnv(ModelBasedEnvironment):
             kernel_decay=cfg.adaptive_kernel_decay,
             uniform_ratio=cfg.adaptive_uniform_ratio,
             ema_alpha=cfg.adaptive_ema_alpha,
-            max_ratio=cfg.adaptive_max_ratio,
+            max_share=cfg.adaptive_max_share,
         )
 
     @property

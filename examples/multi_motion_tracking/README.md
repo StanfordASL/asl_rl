@@ -80,7 +80,7 @@ To evaluate, we play each clip in full from its first frame (8 times each, as th
 
 **Training on BONES-SEED.** On 4000 BONES-SEED clips (8.2 hours of motion: originals only, as the policy is symmetric, sampled from those used by MimicNow, without the 427 held-out clips), the policy fails 7.0 of the held-out clips after 20000 iterations (51 minutes), and 4.0 after 70000 (181 minutes), with a body position error of 2.3 and 2.0 cm. It fails most of the long LAFAN1 clips (about 30 of 40, as one fall in 2 to 4.5 minutes fails a clip), mostly falling, jumping and fighting motions that BONES-SEED has few of.
 
-With this many clips, the failure-driven sampling put about 9% of all episodes in a single 1 s bin. Capping each bin at 100 times its uniform probability (`adaptive_max_ratio`, as XMimic limits the share of each motion), with the rest sampled uniformly, reached by 20000 iterations the tracking of 70000 iterations without the cap:
+With this many clips, the failure-driven sampling put about 9% of all episodes in a single 1 s bin. Capping each bin at 100 times its uniform probability (as XMimic limits the share of each motion), with the rest sampled uniformly, reached by 20000 iterations the tracking of 70000 iterations without the cap:
 
 | After 20000 iterations (seed 43) | Failed held-out clips (of 427) | Return | Body position error | With pushes: failed, body position error |
 |---|---|---|---|---|
@@ -88,6 +88,15 @@ With this many clips, the failure-driven sampling put about 9% of all episodes i
 | Without the cap | 7.0 | 0.931 | 2.3 cm | 8.3, 2.6 cm |
 
 (With pushes: random base velocity changes of up to 0.5 m/s every 1 to 3 s, applied by the evaluation, as the env has none.)
+
+A multiple of uniform, though, shrinks as a share of the starts as the clips grow: on 40000 clips (311000 bins), it let the hardest bins take only 0.03% of the failure-driven starts each, and the failing flips were started no more often than uniformly. The cap is now a share of the failure-driven starts (`adaptive_max_share=0.001`), the same on any dataset, and each clip is divided into its own bins, so that no bin spans two clips. On 40000 BONES-SEED clips (seed 43, 40000 iterations, 110 minutes):
+
+| 4 times per clip | Failed held-out clips (of 427) | Body position error | Failed training clips (random 4000, 2 times) | Failed LAFAN1 clips (of 40) |
+|---|---|---|---|---|
+| Share cap, clip bins | 1.0 | 1.6 cm | 1.0 | 15.3 |
+| 100 times uniform | 2.0 | 1.5 cm | 3.0 | 16.0 |
+
+On LAFAN1 after 5000 iterations, it fails none of the 40 clips, as before, with a body position error of 2.4 rather than 2.5 cm (a share of 0.01 failed 0.25).
 
 **Muon on all layers, a learning rate decay and shorter episodes.** Three changes, each a few lines, then made training both faster and more precise:
 - **Muon on every weight matrix** (the input and output layers, and the critic, too), rather than only the hidden layers of the actor and world model: fewer failures from the middle of training on, and lower tracking errors
