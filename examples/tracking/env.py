@@ -144,9 +144,9 @@ class TrackingEnv(Environment):
         self.gyro_adr = int(model.sensor(g1.GYRO_SENSOR).adr[0])
 
         self.motion = Motion.load(cfg.motion_file, model, self.body_ids)
-        self.sampler = AdaptiveSampler(
-            num_frames=self.motion.num_frames,
-            num_bins=self.motion.num_frames // round(1 / cfg.ctrl_dt) + 1,
+        self.sampler = AdaptiveSampler.create(
+            clip_lengths=[self.motion.num_frames],
+            bin_frames=round(1 / cfg.ctrl_dt),
             kernel_size=cfg.adaptive_kernel_size,
             kernel_decay=cfg.adaptive_kernel_decay,
             uniform_ratio=cfg.adaptive_uniform_ratio,

@@ -213,13 +213,13 @@ class TrackingEnv(ModelBasedEnvironment):
         self.ref_qpos, self.ref_qvel, self.clip_end = load_concatenated_clips(
             cfg.motion_files, model
         )
-        num_frames = self.ref_qpos.shape[0]
         self.leg_geom_ids = np.array(
             [[model.geom(n).id for n in side] for side in g1.LEG_GEOM_NAMES]
         )
-        self.sampler = AdaptiveSampler(
-            num_frames=num_frames,
-            num_bins=num_frames // round(1 / cfg.ctrl_dt) + 1,
+        clip_ends = np.unique(np.asarray(self.clip_end))
+        self.sampler = AdaptiveSampler.create(
+            clip_lengths=np.diff(clip_ends, prepend=-1),  # bins don't span two clips
+            bin_frames=round(1 / cfg.ctrl_dt),
             kernel_size=cfg.adaptive_kernel_size,
             kernel_decay=cfg.adaptive_kernel_decay,
             uniform_ratio=cfg.adaptive_uniform_ratio,
