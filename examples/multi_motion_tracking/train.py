@@ -17,9 +17,11 @@ from asl_rl.wandb_utils import Logger
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    # fromfile_prefix_chars: "@file" reads arguments (e.g. motion files) from file, one per line
+    parser = argparse.ArgumentParser(description=__doc__, fromfile_prefix_chars="@")
     parser.add_argument("--motion-files", type=str, nargs="+", required=True)
     parser.add_argument("--checkpoint", type=str, help="Resume from this checkpoint")
+    # Can increase iterations to improve tracking precision
     parser.add_argument("--iterations", type=int, default=10000)
     parser.add_argument("--num-envs", type=int, default=4096, help="Total, all GPUs")
     parser.add_argument("--num-gpus", type=int, default=1)
