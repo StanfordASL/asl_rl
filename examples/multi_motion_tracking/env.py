@@ -35,10 +35,11 @@ class TrackingConfig:
 
     # The goal: goal_frames reference frames goal_stride steps apart (0.9 s ahead),
     # starting from the frame the next reward scores
-    # TODO(teleop): a live reference has no future. Pad with the current frame, or
-    # track with a fixed lag
     goal_frames: int = 10
     goal_stride: int = 5
+    # Teleop: a live reference has no future, so the actor sees only the first goal
+    # frame. The critic, used only in training, still sees all of them
+    teleop: bool = False
 
     # Actor proprioception noise (uniform half-widths). The goal is noise-free
     noise_projected_gravity: float = 0.05
@@ -343,6 +344,7 @@ class TrackingEnv(ModelBasedEnvironment):
         # Left-right mirrors, matching the layouts of _get_obs
         joints, one = self.joint_mirror, Mirror.identity(1)
         goal = Mirror.concat(joints, joints, VECTOR, ROTATION_6D)
+        actor_goal = goal if self.cfg.teleop else goal.repeat(self.cfg.goal_frames)
         goal = goal.repeat(self.cfg.goal_frames)
         sensors = Mirror.concat(
             VECTOR,  # projected gravity
@@ -351,7 +353,7 @@ class TrackingEnv(ModelBasedEnvironment):
             joints,
             joints,
         )
-        actor = Mirror.concat(sensors, goal)
+        actor = Mirror.concat(sensors, actor_goal)
         critic = Mirror.concat(
             one,  # root height
             VECTOR,  # projected gravity, linear velocity
@@ -667,6 +669,8 @@ def actor_observation(
     goal = goal_window(
         ref_qpos, ref_qvel, clip_end, frame, cfg, anchor_quat, origin=None
     )
+    if cfg.teleop:
+        goal = goal[: goal.size // cfg.goal_frames]
     return jnp.concatenate([sensors, goal])
 
 

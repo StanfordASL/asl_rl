@@ -30,6 +30,7 @@ def main():
     parser.add_argument("--checkpoint", type=str, help="Default: latest in log dir")
     parser.add_argument("--log-dir", type=str, default="logs/40clips-supermimic")
     parser.add_argument("--sim-dt", type=float, default=0.001)
+    parser.add_argument("--teleop", action="store_true", help="Trained with --teleop")
     args = parser.parse_args()
 
     repo_dir = Path(__file__).parent.parent.parent
@@ -38,7 +39,9 @@ def main():
     policy = load_policy(checkpoint_path)
     print(f"Loaded policy from {checkpoint_path}")
 
-    cfg = TrackingConfig(motion_files=(args.motion_file,), sim_dt=args.sim_dt)
+    cfg = TrackingConfig(
+        motion_files=(args.motion_file,), sim_dt=args.sim_dt, teleop=args.teleop
+    )
     m = mujoco.MjModel.from_xml_path(str(g1.SCENE_XML))
     m.opt.timestep = cfg.sim_dt
     d = mujoco.MjData(m)

@@ -27,6 +27,9 @@ def main():
     parser.add_argument("--num-gpus", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--log-dir", type=str, help="Default: logs/<n>clips-supermimic")
+    parser.add_argument(
+        "--teleop", action="store_true", help="The actor sees no future reference"
+    )
     args = parser.parse_args()
 
     cfg = SuperMimicConfig(
@@ -36,7 +39,7 @@ def main():
         # Decaying the policy's learning rate over the run tracks more precisely
         lr_decay_iterations=args.iterations,
     )
-    env_cfg = TrackingConfig(motion_files=tuple(args.motion_files))
+    env_cfg = TrackingConfig(motion_files=tuple(args.motion_files), teleop=args.teleop)
     env = TrackingEnv(env_cfg, num_envs_per_device=cfg.num_envs_per_device)
     # The actor is wider than the single-clip default: slower, but fewer failed clips
     # at convergence. bfloat16 matmuls (as the world model's) are about 10% faster
