@@ -15,6 +15,9 @@ and for each tracked body, from MuJoCo forward kinematics,
 - body_quat_w
 - body_lin_vel_w
 - body_ang_vel_w
+
+Alternatively, load_concatenated_clips keeps only the floating-base qpos and qvel of
+each frame, from which the body terms can be computed when needed (Motion.from_data)
 """
 
 from collections.abc import Sequence
@@ -51,30 +54,10 @@ class Motion:
         cls, motion_file: str | Path, model: mujoco.MjModel, body_ids: Sequence[int]
     ) -> "Motion":
         """Load a frax.ik motion, keeping the bodies with these MuJoCo body ids"""
-        return cls.load_clips([motion_file], model, body_ids)[0]
-
-    @classmethod
-    def load_clips(
-        cls,
-        motion_files: Sequence[str | Path],
-        model: mujoco.MjModel,
-        body_ids: Sequence[int],
-    ) -> tuple["Motion", jax.Array]:
-        """Load several motions, concatenated in time, and the last frame of the clip
-        that each frame belongs to"""
         joint_names = [model.joint(i).name for i in range(1, model.njnt)]
-        body_ids = np.asarray(body_ids)
-        clips = []
-        for f in motion_files:
-            terms = reference_terms(model, load_qpos(f, joint_names), body_ids)
-            clips.append({k: v.astype(np.float32) for k, v in terms.items()})
-        # Concatenated on the host, so that the device only ever holds one copy
-        motion = cls(
-            **{k: jnp.asarray(np.concatenate([c[k] for c in clips])) for k in clips[0]}
-        )
-        lengths = [len(c["joint_pos"]) for c in clips]
-        clip_end = np.repeat(np.cumsum(lengths) - 1, lengths)
-        return motion, jnp.asarray(clip_end, dtype=jnp.int32)
+        q = load_qpos(motion_file, joint_names)
+        terms = reference_terms(model, q, np.asarray(body_ids))
+        return cls(**{k: jnp.asarray(v, dtype=jnp.float32) for k, v in terms.items()})
 
     @classmethod
     def from_data(cls, data, body_ids: jax.Array, root_ids: jax.Array) -> "Motion":
@@ -103,6 +86,24 @@ class Motion:
 
     def _assert_is_trajectory(self):
         assert self.joint_pos.ndim == 2, "Expected the trajectory to have a time axis"
+
+
+def load_concatenated_clips(
+    motion_files: Sequence[str | Path], model: mujoco.MjModel
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Several motions' qpos and qvel, concatenated in time, and the last frame of
+    the clip that each frame belongs to"""
+    joint_names = [model.joint(i).name for i in range(1, model.njnt)]
+    qpos = [load_qpos(f, joint_names) for f in motion_files]
+    qvel = [reference_qvel(q) for q in qpos]
+    lengths = [len(q) for q in qpos]
+    clip_end = np.repeat(np.cumsum(lengths) - 1, lengths)
+    # Concatenated on the host, so that the device only ever holds one copy
+    return (
+        jnp.asarray(np.concatenate(qpos), dtype=jnp.float32),
+        jnp.asarray(np.concatenate(qvel), dtype=jnp.float32),
+        jnp.asarray(clip_end, dtype=jnp.int32),
+    )
 
 
 def load_qpos(motion_file: str | Path, joint_names: Sequence[str]) -> np.ndarray:
@@ -138,16 +139,7 @@ def reference_terms(
     model: mujoco.MjModel, q: np.ndarray, body_ids: np.ndarray
 ) -> dict[str, np.ndarray]:
     """Tracking terms for a qpos trajectory at FPS, for these bodies"""
-    dt = 1.0 / FPS
-    ang_vel_w = _angular_velocity_w(q[:, 3:7], dt)
-    qvel = np.concatenate(
-        [
-            np.gradient(q[:, :3], dt, axis=0),
-            _rotate_inverse(q[:, 3:7], ang_vel_w),  # free-joint ang vel is local
-            np.gradient(q[:, 7:], dt, axis=0),
-        ],
-        axis=1,
-    )
+    qvel = reference_qvel(q)
     data = mujoco.MjData(model)
     root = model.body_rootid[body_ids]
     pos, quat, lin_vel, ang_vel = [], [], [], []
@@ -171,6 +163,20 @@ def reference_terms(
         "body_lin_vel_w": np.asarray(lin_vel),
         "body_ang_vel_w": np.asarray(ang_vel),
     }
+
+
+def reference_qvel(q: np.ndarray) -> np.ndarray:
+    """The qvel of a qpos trajectory at FPS, from finite differences"""
+    dt = 1.0 / FPS
+    ang_vel_w = _angular_velocity_w(q[:, 3:7], dt)
+    return np.concatenate(
+        [
+            np.gradient(q[:, :3], dt, axis=0),
+            _rotate_inverse(q[:, 3:7], ang_vel_w),  # free-joint ang vel is local
+            np.gradient(q[:, 7:], dt, axis=0),
+        ],
+        axis=1,
+    )
 
 
 def resample(q: np.ndarray, fps: float) -> np.ndarray:

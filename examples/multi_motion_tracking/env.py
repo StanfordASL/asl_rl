@@ -18,7 +18,7 @@ from mujoco import mjx
 from asl_rl import Observation
 from asl_rl.extras import math_utils as mu
 from asl_rl.extras.adaptive_sampling import AdaptiveSampler
-from asl_rl.extras.motion import Motion, reanchor
+from asl_rl.extras.motion import Motion, load_concatenated_clips, reanchor
 from asl_rl.extras.supermimic import ModelBasedEnvironment, ModelState
 from asl_rl.symmetry import PSEUDOVECTOR, ROTATION_6D, VECTOR, Mirror, joint_mirror
 
@@ -206,15 +206,20 @@ class TrackingEnv(ModelBasedEnvironment):
             [jnp.asarray(hi, float) for _, hi in ranges]
         )
 
-        self.motion, self.clip_end = Motion.load_clips(
-            cfg.motion_files, model, self.body_ids
+        # Only the reference's qpos and qvel are stored: its body terms are computed
+        # when needed (_reference). The anchor (the pelvis) is the floating base, so
+        # its pose is qpos[:7]
+        assert model.body(g1.ANCHOR_BODY).jntadr[0] == 0
+        self.ref_qpos, self.ref_qvel, self.clip_end = load_concatenated_clips(
+            cfg.motion_files, model
         )
+        num_frames = self.ref_qpos.shape[0]
         self.leg_geom_ids = np.array(
             [[model.geom(n).id for n in side] for side in g1.LEG_GEOM_NAMES]
         )
         self.sampler = AdaptiveSampler(
-            num_frames=self.motion.num_frames,
-            num_bins=self.motion.num_frames // round(1 / cfg.ctrl_dt) + 1,
+            num_frames=num_frames,
+            num_bins=num_frames // round(1 / cfg.ctrl_dt) + 1,
             kernel_size=cfg.adaptive_kernel_size,
             kernel_decay=cfg.adaptive_kernel_decay,
             uniform_ratio=cfg.adaptive_uniform_ratio,
@@ -253,7 +258,12 @@ class TrackingEnv(ModelBasedEnvironment):
         )
         frame = self.sampler.sample(shared, frame_key)
         qpos, qvel = reference_state(
-            self.motion[frame], cfg, self.soft_lowers, self.soft_uppers, rsi_key
+            self.ref_qpos[frame],
+            self.ref_qvel[frame],
+            cfg,
+            self.soft_lowers,
+            self.soft_uppers,
+            rsi_key,
         )
         data = self.data_template.replace(qpos=qpos, qvel=qvel, ctrl=qpos[7:])
         data = mjx.forward(model, data)
@@ -287,7 +297,7 @@ class TrackingEnv(ModelBasedEnvironment):
             sensors=jnp.concatenate([state.sensors[1:], sensors[None]]),
         )
         frame = self._frame(next_state)
-        ref_motion = self.motion[frame]
+        ref_motion, ref_data = self._reference(frame)
         robot_motion = Motion.from_data(data, self.body_ids, self.body_root_ids)
         reanchored_motion = reanchor(ref_motion, robot_motion, g1.ANCHOR_IDX)
 
@@ -299,7 +309,7 @@ class TrackingEnv(ModelBasedEnvironment):
             ref_motion, robot_motion, reanchored_motion, action, state.last_act
         )
         if self.cfg.w_leg_clearance:
-            terms["leg_clearance"] = self._leg_clearance(data, ref_motion)
+            terms["leg_clearance"] = self._leg_clearance(data, ref_data)
         reward = jnp.nan_to_num(sum(terms.values()) * self.cfg.ctrl_dt)
         reward = jnp.clip(reward, -self.cfg.reward_clip, self.cfg.reward_clip)
         truncated = (next_state.step >= self.cfg.episode_length) | (
@@ -401,7 +411,7 @@ class TrackingEnv(ModelBasedEnvironment):
         # As in step, but on the predicted state, and with smooth terminations
         cfg, task = self.cfg, state.task
         frame = jnp.minimum(task.frame + 1, self.clip_end[task.frame])
-        ref_motion = self.motion[frame]
+        ref_motion, ref_data = self._reference(frame)
         data = self._kinematics(qpos, qvel)
         robot_motion = Motion.from_data(data, self.body_ids, self.body_root_ids)
         reanchored_motion = reanchor(ref_motion, robot_motion, g1.ANCHOR_IDX)
@@ -409,7 +419,7 @@ class TrackingEnv(ModelBasedEnvironment):
             ref_motion, robot_motion, reanchored_motion, action, task.last_act
         )
         if cfg.w_leg_clearance:
-            terms["leg_clearance"] = self._leg_clearance(data, ref_motion)
+            terms["leg_clearance"] = self._leg_clearance(data, ref_data)
         reward = jnp.clip(
             sum(terms.values()) * cfg.ctrl_dt, -cfg.reward_clip, cfg.reward_clip
         )
@@ -428,11 +438,21 @@ class TrackingEnv(ModelBasedEnvironment):
 
     def _kinematics(self, qpos: jax.Array, qvel: jax.Array) -> mjx.Data:
         # Body poses, velocities, and sensors of a (predicted) state, differentiably
+        data = self._body_kinematics(qpos, qvel)
+        data = mjx.sensor_pos(self.mjx_model_jax, data)
+        return mjx.sensor_vel(self.mjx_model_jax, data)
+
+    def _body_kinematics(self, qpos: jax.Array, qvel: jax.Array) -> mjx.Data:
         model, data = self.mjx_model_jax, self.data_template_jax
         data = data.replace(qpos=qpos, qvel=qvel)
-        for fn in (mjx.kinematics, mjx.com_pos, mjx.com_vel, mjx.sensor_pos):
+        for fn in (mjx.kinematics, mjx.com_pos, mjx.com_vel):
             data = fn(model, data)
-        return mjx.sensor_vel(model, data)
+        return data
+
+    def _reference(self, frame: jax.Array) -> tuple[Motion, mjx.Data]:
+        """The reference's tracked-body terms at a frame, and its kinematics"""
+        data = self._body_kinematics(self.ref_qpos[frame], self.ref_qvel[frame])
+        return Motion.from_data(data, self.body_ids, self.body_root_ids), data
 
     def _state_obs(self, state: TrackingState) -> Observation:
         return self._get_obs(
@@ -476,13 +496,20 @@ class TrackingEnv(ModelBasedEnvironment):
         # pelvis orientation, yaw included, as in SuperMimic. On hardware, this comes
         # from a (drifting) state estimate; consider noise, or a yaw-free version
         actor = actor_observation(
-            self.motion, self.clip_end, frame, cfg, anchor_quat, sensors
+            self.ref_qpos,
+            self.ref_qvel,
+            self.clip_end,
+            frame,
+            cfg,
+            anchor_quat,
+            sensors,
         )
 
         # Privileged critic: the floating base state, the goal relative to the robot,
         # and the normalized domain randomization
         robot_goal = goal_window(
-            self.motion,
+            self.ref_qpos,
+            self.ref_qvel,
             self.clip_end,
             frame,
             cfg,
@@ -566,17 +593,11 @@ class TrackingEnv(ModelBasedEnvironment):
             "joint_limit": cfg.w_joint_limit * joint_limit,
         }
 
-    def _leg_clearance(self, data: mjx.Data, ref_motion: Motion) -> jax.Array:
+    def _leg_clearance(self, data: mjx.Data, ref_data: mjx.Data) -> jax.Array:
         """The weighted leg clearance cost. Only what is closer than the reference
         counts, so that motions with crossed legs aren't charged for the reference's
         own pose"""
         cfg = self.cfg
-        ref_qpos = jnp.concatenate(
-            [jnp.array([0, 0, 0, 1, 0, 0, 0.0]), ref_motion.joint_pos]
-        )
-        ref_data = mjx.kinematics(
-            self.mjx_model_jax, self.data_template_jax.replace(qpos=ref_qpos)
-        )
         margin = jnp.clip(self._leg_gap(ref_data), 0.0, cfg.leg_clearance_margin)
         cost = (
             jnp.clip(margin - self._leg_gap(data), min=0.0) / cfg.leg_clearance_margin
@@ -659,7 +680,8 @@ def sensor_observation(
 
 
 def actor_observation(
-    motion: Motion,
+    ref_qpos: jax.Array,
+    ref_qvel: jax.Array,
     clip_end: jax.Array,
     frame: jax.Array,
     cfg: TrackingConfig,
@@ -668,12 +690,15 @@ def actor_observation(
 ) -> jax.Array:
     """The actor's input: its last ``cfg.history_length`` sensor frames (oldest
     first), and the goal with its positions relative to the reference"""
-    goal = goal_window(motion, clip_end, frame, cfg, anchor_quat, origin=None)
+    goal = goal_window(
+        ref_qpos, ref_qvel, clip_end, frame, cfg, anchor_quat, origin=None
+    )
     return jnp.concatenate([sensors.reshape(-1), goal])
 
 
 def goal_window(
-    motion: Motion,
+    ref_qpos: jax.Array,
+    ref_qvel: jax.Array,
     clip_end: jax.Array,
     frame: jax.Array,
     cfg: TrackingConfig,
@@ -685,16 +710,16 @@ def goal_window(
     frame, joint positions and velocities, the anchor position in the ``origin``
     frame (default: the reference anchor at the first goal frame), and the anchor
     orientation relative to the robot's"""
-    anchor = g1.ANCHOR_IDX
     offsets = 1 + cfg.goal_stride * jnp.arange(cfg.goal_frames)
-    window = motion[jnp.minimum(frame + offsets, clip_end[frame])]
-    pos, quat = window.body_pos_w[:, anchor], window.body_quat_w[:, anchor]
+    window = jnp.minimum(frame + offsets, clip_end[frame])
+    qpos, qvel = ref_qpos[window], ref_qvel[window]
+    pos, quat = qpos[:, :3], qpos[:, 3:7]  # the anchor is the floating base
     origin_pos, origin_quat = (pos[0], quat[0]) if origin is None else origin
     n = cfg.goal_frames
     pos = mu.quat_apply_inverse(jnp.broadcast_to(origin_quat, (n, 4)), pos - origin_pos)
     robot_inv = jnp.broadcast_to(mu.quat_inv(robot_anchor_quat), (n, 4))
     ori = mu.matrix_from_quat(mu.quat_mul(robot_inv, quat))[..., :2].reshape(n, -1)
-    joints = [window.joint_pos, window.joint_vel]
+    joints = [qpos[:, 7:], qvel[:, 6:]]
     return jnp.concatenate([*joints, pos, ori], axis=-1).reshape(-1)
 
 
@@ -703,14 +728,16 @@ def projected_gravity(quat: jax.Array) -> jax.Array:
 
 
 def reference_state(
-    ref_motion: Motion,
+    ref_qpos: jax.Array,
+    ref_qvel: jax.Array,
     cfg: TrackingConfig,
     joint_lowers: jax.Array,
     joint_uppers: jax.Array,
     key: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
-    """(qpos, qvel) matching a reference instant. With `key`, adds RSI noise"""
-    joint_pos = ref_motion.joint_pos
+    """(qpos, qvel) matching a reference instant. With `key`, adds RSI noise (to the
+    root pose and world-frame velocities, and to the joint positions)"""
+    joint_pos = ref_qpos[7:]
     pose_noise = jnp.zeros(6)
     vel_noise = jnp.zeros(6)
     joint_noise = jnp.zeros_like(joint_pos)
@@ -729,18 +756,18 @@ def reference_state(
             minval=-cfg.rsi_joint_pos,
             maxval=cfg.rsi_joint_pos,
         )
-    root_pos = ref_motion.body_pos_w[0] + pose_noise[:3]
+    ref_quat = ref_qpos[3:7]
+    root_pos = ref_qpos[:3] + pose_noise[:3]
     root_quat = mu.quat_mul(
-        mu.quat_from_euler_xyz(pose_noise[3], pose_noise[4], pose_noise[5]),
-        ref_motion.body_quat_w[0],
+        mu.quat_from_euler_xyz(pose_noise[3], pose_noise[4], pose_noise[5]), ref_quat
     )
-    lin_vel = ref_motion.body_lin_vel_w[0] + vel_noise[:3]
-    ang_vel = ref_motion.body_ang_vel_w[0] + vel_noise[3:]
+    lin_vel = ref_qvel[:3] + vel_noise[:3]
+    # Free-joint angular velocity is in the body frame
+    ang_vel = mu.quat_apply(ref_quat, ref_qvel[3:6]) + vel_noise[3:]
     joint_pos = jnp.clip(joint_pos + joint_noise, joint_lowers, joint_uppers)
     qpos = jnp.concatenate([root_pos, root_quat, joint_pos])
-    # Free-joint angular velocity is in the body frame
     ang_vel_b = mu.quat_apply_inverse(root_quat, ang_vel)
-    return qpos, jnp.concatenate([lin_vel, ang_vel_b, ref_motion.joint_vel])
+    return qpos, jnp.concatenate([lin_vel, ang_vel_b, ref_qvel[6:]])
 
 
 def sample_dr(key: jax.Array, cfg: TrackingConfig, nu: int) -> DRParams:

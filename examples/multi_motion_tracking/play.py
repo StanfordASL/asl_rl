@@ -21,7 +21,7 @@ import numpy as np
 from env import TrackingConfig, actor_observation, reference_state, sensor_observation
 
 from asl_rl import latest_checkpoint, load_policy
-from asl_rl.extras.motion import Motion
+from asl_rl.extras.motion import load_concatenated_clips
 
 
 def main():
@@ -48,14 +48,15 @@ def main():
     action_scale = np.array(g1.ACTION_SCALE)
     anchor_id = m.body(g1.ANCHOR_BODY).id
     gyro_adr = m.sensor(g1.GYRO_SENSOR).adr[0]
-    body_ids = np.array([m.body(n).id for n in g1.TRACKED_BODY_NAMES])
-    motion = Motion.load(args.motion_file, m, body_ids)
-    clip_end = jnp.full(motion.num_frames, motion.num_frames - 1)
+    ref_qpos, ref_qvel, clip_end = load_concatenated_clips([args.motion_file], m)
+    num_frames = ref_qpos.shape[0]
 
     @jax.jit
     def act(frame, sensors, anchor_quat):
         # sensors: the last history_length sensor frames, oldest first
-        obs = actor_observation(motion, clip_end, frame, cfg, anchor_quat, sensors)
+        obs = actor_observation(
+            ref_qpos, ref_qvel, clip_end, frame, cfg, anchor_quat, sensors
+        )
         obs = jnp.clip(jnp.nan_to_num(obs), -cfg.obs_clip, cfg.obs_clip)
         return policy(obs.astype(jnp.float32))
 
@@ -71,7 +72,7 @@ def main():
     lowers, uppers = m.jnt_range[1:].T
 
     def reset():
-        qpos, qvel = reference_state(motion[0], cfg, lowers, uppers)
+        qpos, qvel = reference_state(ref_qpos[0], ref_qvel[0], cfg, lowers, uppers)
         mujoco.mj_resetData(m, d)
         d.qpos[:], d.qvel[:] = qpos, qvel
         mujoco.mj_forward(m, d)
@@ -82,7 +83,7 @@ def main():
     with mujoco.viewer.launch_passive(m, d) as viewer:
         while viewer.is_running():
             step_start = time.time()
-            frame = min(step, motion.num_frames - 1)
+            frame = min(step, num_frames - 1)
             action = np.asarray(act(frame, sensors, d.xquat[anchor_id]))
             d.ctrl[:] = default_pose + action * action_scale
             mujoco.mj_step(m, d, nstep=n_substeps)
@@ -90,7 +91,7 @@ def main():
             step, last_action = step + 1, action
             sensors = jnp.concatenate([sensors[1:], read_sensors(action)[None]])
 
-            if step >= motion.num_frames - 1:
+            if step >= num_frames - 1:
                 reset()
                 step, last_action = 0, np.zeros(m.nu)
                 sensors = jnp.tile(read_sensors(last_action), (cfg.history_length, 1))
