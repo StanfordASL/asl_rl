@@ -11,7 +11,8 @@ class SuperMimicConfig:
     """Env steps collected per iteration (the inverse of the update-to-data ratio)"""
     action_noise: float = 0.1
     """Std of the Gaussian noise added to the policy's actions in the simulator"""
-    # NOTE: SuperMimic adds no action noise
+    # NOTE: SuperMimic's paper describes this as optional (it widens the actions the
+    # world model is fit on), and its code adds none
     buffer_size: int = 1000
     """Replay buffer length, in env steps"""
     warmup_steps: int = 64
