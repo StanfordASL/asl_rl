@@ -59,21 +59,3 @@ class ReplayBuffer(NamedTuple):
             return x[times, envs]
 
         return jax.tree.map(take, (self.state, self.action, self.done))
-
-    def sample_history(self, key: jax.Array, batch_size: int, length: int):
-        """Random states, each with the `length` - 1 before it (oldest first), as
-        leaves of shape (batch_size, length, ...). Before the start of the episode (or
-        of the buffer), the episode's first stored state is repeated"""
-        size, num_envs = self.done.shape
-        time_key, env_key = jax.random.split(key)
-        oldest = self.index - self.count
-        end = jax.random.randint(time_key, (batch_size, 1), 0, self.count)
-        times = oldest + end + jnp.arange(1 - length, 1)
-        envs = jax.random.randint(env_key, (batch_size, 1), 0, num_envs)
-        # A slot is before the episode if an episode ends at it or any later slot
-        ends = self.done[times % size, envs].at[:, -1].set(False)
-        before = jnp.flip(jnp.cumsum(jnp.flip(ends, 1), 1), 1) > 0
-        first = jnp.sum(before | (times < oldest), axis=1, keepdims=True)
-        times = jnp.maximum(times, times[:, :1] + first) % size
-
-        return jax.tree.map(lambda x: x[times, envs], self.state)

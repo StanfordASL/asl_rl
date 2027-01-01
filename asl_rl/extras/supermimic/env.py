@@ -31,22 +31,13 @@ class ModelBasedEnvironment(Environment):
     differentiable (in qpos and qvel)
     """
 
-    history_length: int = 1
-    """How many consecutive model states model_start takes (for observation
-    histories)"""
-
     def model_state(self, state: State) -> ModelState:
         """What to keep of an env state in the replay buffer"""
         raise NotImplementedError
 
-    def model_start(
-        self, key: jax.Array, window: ModelState
-    ) -> tuple[Observation, ModelState]:
-        """Start imagining from the last of `history_length` consecutive model
-        states of an episode (a leading axis; before the episode starts, its first
-        state is repeated). Returns its (noisy) observation, as env.step would, and the
-        state to imagine from (which can carry more than the stored states, e.g. the
-        observation history)"""
+    def model_start(self, key: jax.Array, state: ModelState) -> Observation:
+        """The (noisy) observation of a stored state to start imagining from, as
+        env.step would return it"""
         raise NotImplementedError
 
     def model_step(

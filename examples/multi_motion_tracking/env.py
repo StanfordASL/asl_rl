@@ -39,9 +39,6 @@ class TrackingConfig:
     # track with a fixed lag
     goal_frames: int = 10
     goal_stride: int = 5
-    # How many of its last sensor frames the actor sees (SuperMimic's paper: 10,
-    # its code: 1)
-    history_length: int = 1
 
     # Actor proprioception noise (uniform half-widths). The goal is noise-free
     noise_projected_gravity: float = 0.05
@@ -116,7 +113,6 @@ class TrackingState:
     step: jax.Array
     last_act: jax.Array
     dr_params: DRParams
-    sensors: jax.Array  # the actor's last history_length sensor frames, oldest first
 
 
 @struct.dataclass
@@ -127,7 +123,6 @@ class ModelTask:
     frame: jax.Array
     last_act: jax.Array
     encoder_bias: jax.Array
-    sensors: jax.Array | None = None  # as TrackingState's, only while imagining
 
 
 class TrackingEnv(ModelBasedEnvironment):
@@ -176,7 +171,6 @@ class TrackingEnv(ModelBasedEnvironment):
         self.foot_geom_ids = np.array([model.geom(n).id for n in g1.FOOT_GEOM_NAMES])
         self.gyro_adr = int(model.sensor(g1.GYRO_SENSOR).adr[0])
 
-        self.history_length = cfg.history_length
         # Uniform noise half-widths on the actor's sensors (layout of
         # sensor_observation; none on the last action)
         nu = self.nu
@@ -274,28 +268,15 @@ class TrackingEnv(ModelBasedEnvironment):
             step=jnp.array(0, dtype=jnp.int32),
             last_act=jnp.zeros(self.nu),
             dr_params=dr_params,
-            # The first reading, repeated with fresh noise, as model_start pads
-            sensors=jax.vmap(self._sensors, (None, None, None, 0))(
-                data,
-                jnp.zeros(self.nu),
-                dr_params.encoder_bias,
-                jax.random.split(sensor_key, cfg.history_length),
-            ),
         )
-        return self._state_obs(state), state
+        return self._state_obs(state, sensor_key), state
 
     def step(self, key: jax.Array, state: TrackingState, action: jax.Array, shared):
         model = randomize_model(
             self.mjx_model, state.dr_params, self.torso_id, self.foot_geom_ids
         )
         data = self._sim_step(model, state, action)
-        sensors = self._sensors(data, action, state.dr_params.encoder_bias, key)
-        next_state = state.replace(
-            data=data,
-            step=state.step + 1,
-            last_act=action,
-            sensors=jnp.concatenate([state.sensors[1:], sensors[None]]),
-        )
+        next_state = state.replace(data=data, step=state.step + 1, last_act=action)
         frame = self._frame(next_state)
         ref_motion, ref_data = self._reference(frame)
         robot_motion = Motion.from_data(data, self.body_ids, self.body_root_ids)
@@ -324,7 +305,7 @@ class TrackingEnv(ModelBasedEnvironment):
             ).items()
         }
         info |= {f"sampler/{k}": v for k, v in self.sampler.metrics(shared).items()}
-        obs = self._state_obs(next_state)
+        obs = self._state_obs(next_state, key)
         return obs, next_state, reward, terminated, truncated, info
 
     def _sim_step(self, model, state: TrackingState, action) -> mjx.Data:
@@ -370,7 +351,7 @@ class TrackingEnv(ModelBasedEnvironment):
             joints,
             joints,
         )
-        actor = Mirror.concat(sensors.repeat(self.cfg.history_length), goal)
+        actor = Mirror.concat(sensors, goal)
         critic = Mirror.concat(
             one,  # root height
             VECTOR,  # projected gravity, linear velocity
@@ -387,18 +368,11 @@ class TrackingEnv(ModelBasedEnvironment):
         # COM offset, foot friction, encoder bias (see _sim_params)
         return Mirror.concat(VECTOR, Mirror.identity(1), self.joint_mirror)
 
-    def model_start(
-        self, key: jax.Array, window: ModelState
-    ) -> tuple[Observation, ModelState]:
-        # The sensor history of the window, with fresh noise
-        datas = jax.vmap(self._kinematics)(window.qpos, window.qvel)
-        keys = jax.random.split(key, self.history_length)
-        task = window.task
-        sensors = jax.vmap(self._sensors)(datas, task.last_act, task.encoder_bias, keys)
-        state, data = jax.tree.map(lambda x: x[-1], (window, datas))
-        state = state._replace(task=state.task.replace(sensors=sensors))
-        obs = self._get_obs(data, state.task.frame, sensors, state.sim_params)
-        return obs, state
+    def model_start(self, key: jax.Array, state: ModelState) -> Observation:
+        task = state.task
+        data = self._kinematics(state.qpos, state.qvel)
+        sensors = self._sensors(data, task.last_act, task.encoder_bias, key)
+        return self._get_obs(data, task.frame, sensors, state.sim_params)
 
     def model_step(
         self,
@@ -427,11 +401,8 @@ class TrackingEnv(ModelBasedEnvironment):
         errors = jnp.concatenate([jnp.atleast_1d(e) for e in errors.values()])
         survival = jnp.prod(jax.nn.sigmoid((1.0 - errors) / cfg.termination_softness))
         sensors = self._sensors(data, action, task.encoder_bias, key)
-        sensors = jnp.concatenate([task.sensors[1:], sensors[None]])
         next_state = state._replace(
-            qpos=qpos,
-            qvel=qvel,
-            task=task.replace(frame=frame, last_act=action, sensors=sensors),
+            qpos=qpos, qvel=qvel, task=task.replace(frame=frame, last_act=action)
         )
         obs = self._get_obs(data, frame, sensors, state.sim_params)
         return obs, next_state, reward, 1.0 - survival
@@ -454,9 +425,12 @@ class TrackingEnv(ModelBasedEnvironment):
         data = self._body_kinematics(self.ref_qpos[frame], self.ref_qvel[frame])
         return Motion.from_data(data, self.body_ids, self.body_root_ids), data
 
-    def _state_obs(self, state: TrackingState) -> Observation:
+    def _state_obs(self, state: TrackingState, key: jax.Array) -> Observation:
+        sensors = self._sensors(
+            state.data, state.last_act, state.dr_params.encoder_bias, key
+        )
         return self._get_obs(
-            state.data, self._frame(state), state.sensors, self._sim_params(state)
+            state.data, self._frame(state), sensors, self._sim_params(state)
         )
 
     def _sensors(
@@ -491,7 +465,7 @@ class TrackingEnv(ModelBasedEnvironment):
         anchor_pos, anchor_quat = data.xpos[pelvis], data.xquat[pelvis]
         joint_pos, joint_vel = data.qpos[7:], data.qvel[6:]
 
-        # Sensor-only actor: its last sensor readings, and the goal
+        # Sensor-only actor: its sensor readings, and the goal
         # TODO: the goal's anchor orientation is relative to the true (noise-free)
         # pelvis orientation, yaw included, as in SuperMimic. On hardware, this comes
         # from a (drifting) state estimate; consider noise, or a yaw-free version
@@ -688,12 +662,12 @@ def actor_observation(
     anchor_quat: jax.Array,
     sensors: jax.Array,
 ) -> jax.Array:
-    """The actor's input: its last ``cfg.history_length`` sensor frames (oldest
-    first), and the goal with its positions relative to the reference"""
+    """The actor's input: its sensor readings, and the goal with its positions
+    relative to the reference"""
     goal = goal_window(
         ref_qpos, ref_qvel, clip_end, frame, cfg, anchor_quat, origin=None
     )
-    return jnp.concatenate([sensors.reshape(-1), goal])
+    return jnp.concatenate([sensors, goal])
 
 
 def goal_window(

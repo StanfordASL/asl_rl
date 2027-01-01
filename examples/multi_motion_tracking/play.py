@@ -53,7 +53,6 @@ def main():
 
     @jax.jit
     def act(frame, sensors, anchor_quat):
-        # sensors: the last history_length sensor frames, oldest first
         obs = actor_observation(
             ref_qpos, ref_qvel, clip_end, frame, cfg, anchor_quat, sensors
         )
@@ -79,22 +78,20 @@ def main():
 
     reset()
     step, last_action = 0, np.zeros(m.nu)
-    sensors = jnp.tile(read_sensors(last_action), (cfg.history_length, 1))
     with mujoco.viewer.launch_passive(m, d) as viewer:
         while viewer.is_running():
             step_start = time.time()
             frame = min(step, num_frames - 1)
+            sensors = read_sensors(last_action)
             action = np.asarray(act(frame, sensors, d.xquat[anchor_id]))
             d.ctrl[:] = default_pose + action * action_scale
             mujoco.mj_step(m, d, nstep=n_substeps)
             viewer.sync()
             step, last_action = step + 1, action
-            sensors = jnp.concatenate([sensors[1:], read_sensors(action)[None]])
 
             if step >= num_frames - 1:
                 reset()
                 step, last_action = 0, np.zeros(m.nu)
-                sensors = jnp.tile(read_sensors(last_action), (cfg.history_length, 1))
 
             elapsed = time.time() - step_start
             if elapsed < cfg.ctrl_dt:

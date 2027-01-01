@@ -118,14 +118,14 @@ def imagine(
     world_model: WorldModel,
     actor_params: Any,
     training: TrainingState,
-    window: ModelState,
+    state: ModelState,
     key: jax.Array,
     horizon: int,
 ) -> ImaginedRollout:
-    """Roll out the policy in the world model, from the last states of a batch of
-    replay buffer windows (see ModelBasedEnvironment.model_start)"""
+    """Roll out the policy in the world model, from a batch of replay buffer
+    states"""
     normalize = training.normalizer.normalize
-    batch_size = window.sim_params.shape[0]
+    batch_size = state.sim_params.shape[0]
 
     def step(carry, key):
         state, norm_obs = carry
@@ -144,9 +144,7 @@ def imagine(
         return (next_state, normalize(next_obs)), (norm_obs.critic, reward, termination)
 
     start_key, key = jax.random.split(key)
-    obs, state = jax.vmap(env.model_start)(
-        jax.random.split(start_key, batch_size), window
-    )
+    obs = jax.vmap(env.model_start)(jax.random.split(start_key, batch_size), state)
     # Checkpointing the step recomputes its intermediate values in the backward pass,
     # rather than storing them: much faster, as storing them takes many small GPU
     # kernels
@@ -167,12 +165,13 @@ def update_policy(
     """One step on the imagined return (bootstrapped by the critic), then the critic"""
     batch_size = cfg.batch_size // cfg.num_devices
     start_key, imagine_key, critic_key = jax.random.split(key, 3)
-    window = buffer.sample_history(start_key, batch_size, env.history_length)
+    start, _, _ = buffer.sample(start_key, batch_size, 1)
+    start = jax.tree.map(lambda x: x[:, 0], start)
     discount = cfg.gamma ** jnp.arange(cfg.horizon)[:, None]
 
     def loss_fn(actor_params):
         rollout = imagine(
-            env, world_model, actor_params, training, window, imagine_key, cfg.horizon
+            env, world_model, actor_params, training, start, imagine_key, cfg.horizon
         )
         # Soft terminations: each step counts by the probability of reaching it
         alive = jnp.cumprod(1.0 - rollout.termination, axis=0)
