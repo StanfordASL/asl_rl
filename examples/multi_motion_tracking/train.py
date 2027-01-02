@@ -6,8 +6,8 @@ import os
 from pathlib import Path
 
 # JAX preallocates 75% of GPU memory by default, which isn't enough for the large actor
-# with 4096 envs on a 24 GB GPU
-os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.95")
+# with 4096 envs on a 24 GB GPU. 95% leaves too little for MuJoCo Warp next to a desktop
+os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.9")
 
 from env import TrackingConfig, TrackingEnv
 
