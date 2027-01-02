@@ -37,14 +37,15 @@ python examples/multi_motion_tracking/train.py --motion-files \
     $(sed "s|.*|<YOUR_FRAX_DIRECTORY>/data/lafan1_frax/&.npz|" examples/multi_motion_tracking/lafan1_40_clips.txt)
 ```
 
-To train on our recommended BONES-SEED clips ([`bones_seed_train_clips.txt`](bones_seed_train_clips.txt): 64,336 clips, 130 hours of motion, the originals of those used by MimicNow, without the 427 held-out clips in [`bones_seed_held_out_clips.txt`](bones_seed_held_out_clips.txt) and 14 clips whose retargeted hip is flipped), retargeted with `frax` (`@` reads the arguments from a file, as there are too many for the command line):
+To train on our recommended BONES-SEED clips (64,777 clips, 131 hours of motion: the originals of those used by MimicNow, whose mirrors the symmetric policy doesn't need), retargeted with `frax`, [`bones_seed_clips.py`](bones_seed_clips.py) lists them from MimicNow's clip numbers and BONES-SEED's extracted G1 clips (`@` reads the arguments from a file, as there are too many for the command line):
 
 ```
-python examples/multi_motion_tracking/train.py --motion-files \
-    @<(sed "s|.*|<YOUR_BONES_FRAX_DIRECTORY>/&.npz|" examples/multi_motion_tracking/bones_seed_train_clips.txt)
+python examples/multi_motion_tracking/bones_seed_clips.py <YOUR_BONES_SEED_DIRECTORY> \
+    <YOUR_BONES_FRAX_DIRECTORY> > bones_seed_clips.txt
+python examples/multi_motion_tracking/train.py --motion-files @bones_seed_clips.txt
 ```
 
-This takes about 30 minutes for the default 10000 iterations on an RTX 4090, and fails none of the held-out clips.
+This takes about 30 minutes for the default 10000 iterations on an RTX 4090. Trained this way without the 427 clips we hold out for evaluation (see below), it fails none of them.
 
 To evaluate, we play each clip in full from its first frame (8 times each, as the simulator isn't bit-deterministic), and count a clip as failed if any training termination triggers. We also evaluate on 427 BONES-SEED clips that the policy never trains on (sampled across its categories, from the clips used by MimicNow, 4 times each), to see how well the policy generalizes to new motions. On a single RTX 4090, after 10000 iterations (measured with the torso anchor, a 2048-wide world model and float32 actor, which took 51 minutes; see below for the faster defaults):
 
