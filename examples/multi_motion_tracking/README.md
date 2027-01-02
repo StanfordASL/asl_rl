@@ -40,8 +40,8 @@ python examples/multi_motion_tracking/train.py --motion-files \
 To train on our recommended BONES-SEED clips (64,777 clips, 131 hours of motion: the originals of those used by MimicNow, whose mirrors the symmetric policy doesn't need), retargeted with `frax`, [`bones_seed_clips.py`](bones_seed_clips.py) lists them from MimicNow's clip numbers and BONES-SEED's extracted G1 clips (`@` reads the arguments from a file, as there are too many for the command line):
 
 ```
-python examples/multi_motion_tracking/bones_seed_clips.py <YOUR_BONES_SEED_DIRECTORY> \
-    <YOUR_BONES_FRAX_DIRECTORY> > bones_seed_clips.txt
+python examples/multi_motion_tracking/bones_seed_clips.py --bones-seed-dir <YOUR_BONES_SEED_DIRECTORY> \
+    --frax-dir <YOUR_BONES_FRAX_DIRECTORY>
 python examples/multi_motion_tracking/train.py --motion-files @bones_seed_clips.txt
 ```
 
